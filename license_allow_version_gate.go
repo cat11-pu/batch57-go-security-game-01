@@ -1,10 +1,11 @@
 package task
 
-import "errors"
-
-// errNotImplemented is returned by every entry point that still has to be
-// written.
-var errNotImplemented = errors.New("not implemented")
+import (
+	"errors"
+	"sort"
+	"strings"
+	"sync"
+)
 
 var (
 	// ErrUnknownComponent reports a component identifier that was never
@@ -28,6 +29,10 @@ var (
 	// ErrInvalidSnapshot reports snapshot content that cannot be restored.
 	ErrInvalidSnapshot = errors.New("invalid gate snapshot")
 )
+
+// errEmptyPolicyVersion is returned when a policy version is set to a blank
+// value.
+var errEmptyPolicyVersion = errors.New("policy version must not be empty")
 
 // Allow record states. A record is effective for the policy version named in
 // its PolicyVersion field until it is revoked; records issued under an earlier
@@ -120,21 +125,40 @@ type GateState struct {
 // LicenseAllowVersionGate judges component compliance from license allow
 // decisions that are bound to the policy version which issued them.
 type LicenseAllowVersionGate struct {
+	// mu serializes every operation. Each call holds it for its whole body and
+	// Reevaluate holds it for the entire recompute pass, so concurrent queries
+	// always observe a self-consistent state rather than a half-applied change.
+	mu sync.Mutex
+
 	policyVersion string
 	epoch         int
-	known         map[string]struct{}
-	allows        []AllowRecord
-	assessed      map[string]string
+
+	known map[string]struct{}
+
+	// allows is the append-only audit trail of every allow decision. Records
+	// are bound to the policy version that issued them and are never removed;
+	// revocation flips the status of the matching current-version record.
+	allows []AllowRecord
+
+	// assessed maps a component id to the license its latest assessment used.
+	assessed map[string]string
+	// assessedEpoch is the policy epoch at which each assessment was
+	// completed. An assessment is current only while its epoch equals the
+	// gate epoch.
 	assessedEpoch map[string]int
+	// assessedVersion records the policy version string at assessment time so
+	// blocked verdicts and snapshots can report the originating policy point.
+	assessedVersion map[string]string
 }
 
 // NewLicenseAllowVersionGate creates an empty gate with no active policy
 // version.
 func NewLicenseAllowVersionGate() *LicenseAllowVersionGate {
 	return &LicenseAllowVersionGate{
-		known:         map[string]struct{}{},
-		assessed:      map[string]string{},
-		assessedEpoch: map[string]int{},
+		known:           map[string]struct{}{},
+		assessed:        map[string]string{},
+		assessedEpoch:   map[string]int{},
+		assessedVersion: map[string]string{},
 	}
 }
 
@@ -142,7 +166,10 @@ func NewLicenseAllowVersionGate() *LicenseAllowVersionGate {
 // components and license names. Registering the same identifier again is
 // idempotent.
 func (g *LicenseAllowVersionGate) RegisterKnown(id string) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.known[id] = struct{}{}
+	return nil
 }
 
 // SetPolicyVersion makes v the active policy version. The first version bumps
@@ -150,7 +177,22 @@ func (g *LicenseAllowVersionGate) RegisterKnown(id string) error {
 // repeat of the same version is a no-op that does not bump the epoch or
 // re-evaluate anything. A blank version is rejected and changes nothing.
 func (g *LicenseAllowVersionGate) SetPolicyVersion(v string) error {
-	return errNotImplemented
+	if v == "" {
+		return errEmptyPolicyVersion
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	// Re-setting the active version is idempotent: no epoch bump and no
+	// recomputation is triggered.
+	if v == g.policyVersion {
+		return nil
+	}
+
+	g.policyVersion = v
+	g.epoch++
+	return nil
 }
 
 // Assess records that componentID was assessed against license under the
@@ -159,7 +201,20 @@ func (g *LicenseAllowVersionGate) SetPolicyVersion(v string) error {
 // An assessment never by itself grants a conclusion: without an effective
 // allow the component stays blocked.
 func (g *LicenseAllowVersionGate) Assess(componentID, license string) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !g.isKnownLocked(componentID) {
+		return ErrUnknownComponent
+	}
+	if !g.isKnownLocked(license) {
+		return ErrUnknownLicense
+	}
+
+	g.assessed[componentID] = license
+	g.assessedEpoch[componentID] = g.epoch
+	g.assessedVersion[componentID] = g.policyVersion
+	return nil
 }
 
 // Allow records an allow decision for license signed by approver under
@@ -169,7 +224,37 @@ func (g *LicenseAllowVersionGate) Assess(componentID, license string) error {
 // license under one policy version, so a duplicate returns ErrDuplicateAllow
 // and the existing record is kept unchanged.
 func (g *LicenseAllowVersionGate) Allow(license, approver, policyVersion string) error {
-	return errNotImplemented
+	approver = strings.TrimSpace(approver)
+	if approver == "" {
+		return ErrApproverRequired
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !g.isKnownLocked(license) {
+		return ErrUnknownLicense
+	}
+	if policyVersion == "" || policyVersion != g.policyVersion {
+		return ErrPolicyVersionMismatch
+	}
+
+	for i := range g.allows {
+		record := &g.allows[i]
+		if record.License == license &&
+			record.PolicyVersion == g.policyVersion &&
+			record.Status == AllowEffective {
+			return ErrDuplicateAllow
+		}
+	}
+
+	g.allows = append(g.allows, AllowRecord{
+		License:       license,
+		Approver:      approver,
+		PolicyVersion: g.policyVersion,
+		Status:        AllowEffective,
+	})
+	return nil
 }
 
 // Revoke withdraws the effective allow of license under the active policy
@@ -177,15 +262,78 @@ func (g *LicenseAllowVersionGate) Allow(license, approver, policyVersion string)
 // ErrNotAllowed; revoking an already revoked record is idempotent and changes
 // no other record.
 func (g *LicenseAllowVersionGate) Revoke(license string) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	hasRevokedCurrent := false
+	for i := range g.allows {
+		record := &g.allows[i]
+		if record.License != license || record.PolicyVersion != g.policyVersion {
+			continue
+		}
+		switch record.Status {
+		case AllowEffective:
+			record.Status = AllowRevoked
+			return nil
+		case AllowRevoked:
+			hasRevokedCurrent = true
+		}
+	}
+
+	// A current-version record that is already revoked makes the repeated
+	// revocation idempotent. A license with no record under the active version
+	// (including one only present under an older version) cannot be revoked.
+	if hasRevokedCurrent {
+		return nil
+	}
+	return ErrNotAllowed
 }
 
 // Reevaluate refreshes every recorded assessment under the active policy
-// version. Only allow records of the active version are taken into account;
-// records from earlier versions stay in the audit list and unknown identifiers
-// stay blocked.
+// version. Allow records are grouped by the policy version that issued them;
+// only the group matching the active version is adopted, while records from
+// earlier versions stay in the audit list and unknown identifiers stay
+// blocked. The pass is idempotent and runs as one locked recompute.
 func (g *LicenseAllowVersionGate) Reevaluate() error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	// Group the audit trail by issuing policy version. The active group is
+	// the only one allowed to participate in adjudication; older groups are
+	// retained for audit and statistics only.
+	groups := make(map[string][]AllowRecord)
+	for _, record := range g.allows {
+		groups[record.PolicyVersion] = append(groups[record.PolicyVersion], record)
+	}
+
+	// Adopt the effective records of the active version. The write path
+	// guarantees at most one effective record per license/version; the first
+	// record wins defensively if an imported state ever contains extras.
+	activeEffective := make(map[string]AllowRecord)
+	for _, record := range groups[g.policyVersion] {
+		if record.Status != AllowEffective {
+			continue
+		}
+		if _, exists := activeEffective[record.License]; !exists {
+			activeEffective[record.License] = record
+		}
+	}
+
+	// Refresh every completed assessment onto the active policy point.
+	// Assessments bound to unknown identifiers are never refreshed into a
+	// conclusion: they remain blocked.
+	for componentID, license := range g.assessed {
+		if !g.isKnownLocked(componentID) || !g.isKnownLocked(license) {
+			continue
+		}
+		g.assessedEpoch[componentID] = g.epoch
+		g.assessedVersion[componentID] = g.policyVersion
+	}
+
+	// The adopted map is the version-isolated effective allow set of this
+	// recompute. Verdict, Pending and Stats derive conclusions from the same
+	// active-version records under the gate lock.
+	return nil
 }
 
 // Verdict returns the conclusion of componentID. An unknown component returns
@@ -193,29 +341,283 @@ func (g *LicenseAllowVersionGate) Reevaluate() error {
 // version, or holds no effective allow, returns a blocked verdict together with
 // ErrNotAllowed.
 func (g *LicenseAllowVersionGate) Verdict(componentID string) (Verdict, error) {
-	return Verdict{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !g.isKnownLocked(componentID) {
+		return Verdict{ComponentID: componentID, Status: VerdictBlocked}, ErrUnknownComponent
+	}
+
+	verdict := g.verdictLocked(componentID)
+	if verdict.Status == VerdictAllowed {
+		return verdict, nil
+	}
+	return verdict, ErrNotAllowed
 }
 
 // Pending returns the identifiers of the assessed components that have no
 // concludable verdict yet, in ascending order.
 func (g *LicenseAllowVersionGate) Pending() []string {
-	return nil
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	pending := make([]string, 0)
+	for componentID := range g.assessed {
+		if g.verdictLocked(componentID).Status != VerdictAllowed {
+			pending = append(pending, componentID)
+		}
+	}
+	sort.Strings(pending)
+	return pending
 }
 
 // Snapshot copies the policy point, the audit list of allow records and the
 // conclusions into a resumable state.
 func (g *LicenseAllowVersionGate) Snapshot() (GateState, error) {
-	return GateState{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	known := make([]string, 0, len(g.known))
+	for id := range g.known {
+		known = append(known, id)
+	}
+	sort.Strings(known)
+
+	allows := make([]AllowRecord, len(g.allows))
+	copy(allows, g.allows)
+
+	verdicts := make([]Verdict, 0, len(g.known))
+	for _, id := range known {
+		verdicts = append(verdicts, g.verdictLocked(id))
+	}
+
+	return GateState{
+		PolicyVersion: g.policyVersion,
+		Epoch:         g.epoch,
+		Known:         known,
+		Allows:        allows,
+		Verdicts:      verdicts,
+	}, nil
 }
 
 // Restore replaces the gate content with a snapshot. A state that cannot be
 // restored returns ErrInvalidSnapshot and leaves the gate untouched; a restore
 // may not move the policy epoch back.
-func (g *LicenseAllowVersionGate) Restore(s GateState) error {
-	return errNotImplemented
+func (g *LicenseAllowVersionGate) Restore(state GateState) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if err := validateSnapshot(state, g.epoch); err != nil {
+		return err
+	}
+
+	known := make(map[string]struct{}, len(state.Known))
+	for _, id := range state.Known {
+		known[id] = struct{}{}
+	}
+
+	allows := make([]AllowRecord, len(state.Allows))
+	copy(allows, state.Allows)
+
+	assessed := make(map[string]string)
+	assessedEpoch := make(map[string]int)
+	assessedVersion := make(map[string]string)
+	for _, verdict := range state.Verdicts {
+		// A verdict without a license carries no completed assessment step.
+		if verdict.License == "" {
+			continue
+		}
+		assessed[verdict.ComponentID] = verdict.License
+		if verdict.Assessed {
+			// The step completed under the snapshot's active policy point.
+			assessedEpoch[verdict.ComponentID] = state.Epoch
+			assessedVersion[verdict.ComponentID] = state.PolicyVersion
+		} else {
+			// The step predates the snapshot policy point and must stay stale
+			// until a fresh Assess or Reevaluate.
+			assessedEpoch[verdict.ComponentID] = state.Epoch - 1
+			assessedVersion[verdict.ComponentID] = verdict.PolicyVersion
+		}
+	}
+
+	// Commit the validated state as one atomic replacement.
+	g.policyVersion = state.PolicyVersion
+	g.epoch = state.Epoch
+	g.known = known
+	g.allows = allows
+	g.assessed = assessed
+	g.assessedEpoch = assessedEpoch
+	g.assessedVersion = assessedVersion
+	return nil
 }
 
 // Stats reports the counters of the gate.
 func (g *LicenseAllowVersionGate) Stats() GateStats {
-	return GateStats{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	stats := GateStats{
+		PolicyVersion: g.policyVersion,
+		Known:         len(g.known),
+	}
+
+	for _, record := range g.allows {
+		switch {
+		case record.PolicyVersion == g.policyVersion && record.Status == AllowEffective:
+			stats.EffectiveAllows++
+		case record.PolicyVersion == g.policyVersion && record.Status == AllowRevoked:
+			stats.RevokedAllows++
+		default:
+			// Records from earlier policy versions are audit-only and never
+			// count as effective under the active version.
+			stats.SupersededAllows++
+		}
+	}
+
+	for componentID := range g.assessed {
+		if g.assessedEpoch[componentID] == g.epoch {
+			stats.Assessed++
+		}
+		if g.verdictLocked(componentID).Status == VerdictAllowed {
+			stats.Allowed++
+		} else {
+			stats.Blocked++
+		}
+	}
+
+	return stats
+}
+
+// isKnownLocked reports whether id was registered. The caller must hold the
+// gate lock.
+func (g *LicenseAllowVersionGate) isKnownLocked(id string) bool {
+	_, ok := g.known[id]
+	return ok
+}
+
+// verdictLocked computes the conclusion for a known component from the
+// current policy point, the component's latest assessment and the effective
+// allow set of the active policy version. The caller must hold the read or
+// gate lock.
+func (g *LicenseAllowVersionGate) verdictLocked(componentID string) Verdict {
+	verdict := Verdict{ComponentID: componentID, Status: VerdictBlocked}
+
+	license, hasAssessment := g.assessed[componentID]
+	if hasAssessment {
+		verdict.License = license
+	}
+
+	currentAssessment := hasAssessment && g.assessedEpoch[componentID] == g.epoch
+	if currentAssessment {
+		verdict.Assessed = true
+		verdict.PolicyVersion = g.policyVersion
+		if g.policyVersion != "" {
+			if _, ok := g.effectiveAllowLocked(license); ok {
+				verdict.Status = VerdictAllowed
+			}
+		}
+		return verdict
+	}
+
+	if hasAssessment {
+		// The assessment was completed under an earlier policy point and no
+		// longer participates until the component is re-assessed or the gate
+		// is recomputed.
+		verdict.Assessed = false
+		verdict.PolicyVersion = g.assessedVersion[componentID]
+	}
+	return verdict
+}
+
+// effectiveAllowLocked returns the effective allow record for license under
+// the active policy version. The version isolation means records issued under
+// older versions are never returned here. The caller must hold the read or
+// gate lock.
+func (g *LicenseAllowVersionGate) effectiveAllowLocked(license string) (AllowRecord, bool) {
+	for i := range g.allows {
+		record := &g.allows[i]
+		if record.License == license &&
+			record.PolicyVersion == g.policyVersion &&
+			record.Status == AllowEffective {
+			return *record, true
+		}
+	}
+	return AllowRecord{}, false
+}
+
+// validateSnapshot checks that state is internally consistent and does not
+// move the gate epoch backward. It never touches the receiver.
+func validateSnapshot(state GateState, currentEpoch int) error {
+	if state.PolicyVersion == "" || state.Epoch <= 0 {
+		return ErrInvalidSnapshot
+	}
+	if state.Epoch < currentEpoch {
+		return ErrInvalidSnapshot
+	}
+
+	known := make(map[string]struct{}, len(state.Known))
+	for _, id := range state.Known {
+		if id == "" {
+			return ErrInvalidSnapshot
+		}
+		known[id] = struct{}{}
+	}
+
+	effectiveKeys := make(map[string]int)
+	for _, record := range state.Allows {
+		if record.License == "" || record.PolicyVersion == "" {
+			return ErrInvalidSnapshot
+		}
+		if record.Status != AllowEffective && record.Status != AllowRevoked {
+			return ErrInvalidSnapshot
+		}
+		if _, ok := known[record.License]; !ok {
+			return ErrInvalidSnapshot
+		}
+		if record.Status == AllowEffective {
+			key := record.License + "\x00" + record.PolicyVersion
+			effectiveKeys[key]++
+			if effectiveKeys[key] > 1 {
+				// Two effective records for one license under one version would
+				// break the single-effective-allow invariant.
+				return ErrInvalidSnapshot
+			}
+		}
+	}
+
+	for _, verdict := range state.Verdicts {
+		if verdict.ComponentID == "" {
+			return ErrInvalidSnapshot
+		}
+		if _, ok := known[verdict.ComponentID]; !ok {
+			return ErrInvalidSnapshot
+		}
+		if verdict.Status != VerdictAllowed && verdict.Status != VerdictBlocked {
+			return ErrInvalidSnapshot
+		}
+		if verdict.License != "" {
+			if _, ok := known[verdict.License]; !ok {
+				return ErrInvalidSnapshot
+			}
+		}
+		if verdict.Status == VerdictAllowed {
+			if !verdict.Assessed || verdict.License == "" || verdict.PolicyVersion == "" {
+				return ErrInvalidSnapshot
+			}
+			backed := false
+			for _, record := range state.Allows {
+				if record.License == verdict.License &&
+					record.PolicyVersion == verdict.PolicyVersion &&
+					record.Status == AllowEffective {
+					backed = true
+					break
+				}
+			}
+			if !backed {
+				return ErrInvalidSnapshot
+			}
+		}
+	}
+
+	return nil
 }
