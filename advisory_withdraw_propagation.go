@@ -1,8 +1,12 @@
 package task
 
-import "errors"
-
-var errNotImplemented = errors.New("not implemented")
+import (
+	"encoding/json"
+	"errors"
+	"sort"
+	"strings"
+	"sync"
+)
 
 var (
 	// ErrAdvisoryNotFound reports a blank advisory number or one that has never
@@ -88,14 +92,113 @@ type PropagationStats struct {
 	Events     int
 }
 
+type advisoryRecord struct {
+	id          string
+	state       AdvisoryState
+	revision    int
+	reason      string
+	withdrawnAt int64
+	events      []Event
+}
+
+type linkRecord struct {
+	advisoryID string
+	revision   int
+	active     bool
+}
+
+type findingRecord struct {
+	id      string
+	pending bool
+	links   []linkRecord
+}
+
+const snapshotVersion = 1
+
+type propagationSnapshot struct {
+	Version    int                `json:"version"`
+	NextSeq    int64              `json:"next_seq"`
+	Advisories []snapshotAdvisory `json:"advisories"`
+	Findings   []snapshotFinding  `json:"findings"`
+}
+
+type snapshotAdvisory struct {
+	ID          string        `json:"id"`
+	State       AdvisoryState `json:"state"`
+	Revision    int           `json:"revision"`
+	Reason      string        `json:"reason,omitempty"`
+	WithdrawnAt int64         `json:"withdrawn_at,omitempty"`
+	Events      []Event       `json:"events,omitempty"`
+}
+
+type snapshotFinding struct {
+	ID      string         `json:"id"`
+	Pending bool           `json:"pending"`
+	Links   []snapshotLink `json:"links,omitempty"`
+}
+
+type snapshotLink struct {
+	AdvisoryID string `json:"advisory_id"`
+	Revision   int    `json:"revision"`
+	Active     bool   `json:"active"`
+}
+
 // AdvisoryWithdrawPropagation keeps the advisory state graph together with the
 // findings that reference each advisory, and propagates a withdraw to every
 // referencing finding.
-type AdvisoryWithdrawPropagation struct{}
+type AdvisoryWithdrawPropagation struct {
+	mu         sync.Mutex
+	advisories map[string]*advisoryRecord
+	findings   map[string]*findingRecord
+	seq        int64
+}
 
 // NewAdvisoryWithdrawPropagation creates an empty propagation graph.
 func NewAdvisoryWithdrawPropagation() *AdvisoryWithdrawPropagation {
-	return &AdvisoryWithdrawPropagation{}
+	return &AdvisoryWithdrawPropagation{
+		advisories: make(map[string]*advisoryRecord),
+		findings:   make(map[string]*findingRecord),
+	}
+}
+
+func blank(value string) bool {
+	return strings.TrimSpace(value) == ""
+}
+
+func (p *AdvisoryWithdrawPropagation) nextSeq() int64 {
+	p.seq++
+	return p.seq
+}
+
+func (p *AdvisoryWithdrawPropagation) findingState(f *findingRecord) FindingState {
+	if f.pending {
+		return FindingPending
+	}
+	hasActiveLink := false
+	for _, link := range f.links {
+		if !link.active {
+			continue
+		}
+		hasActiveLink = true
+		if advisory := p.advisories[link.advisoryID]; advisory != nil && advisory.state == AdvisoryPublished {
+			return FindingLinked
+		}
+	}
+	if hasActiveLink {
+		return FindingPending
+	}
+	return FindingCleared
+}
+
+func sortedEvents(events []Event) []Event {
+	out := append([]Event(nil), events...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].At != out[j].At {
+			return out[i].At < out[j].At
+		}
+		return out[i].Seq < out[j].Seq
+	})
+	return out
 }
 
 // Publish puts an advisory into the published state at the given generation. A
@@ -103,7 +206,33 @@ func NewAdvisoryWithdrawPropagation() *AdvisoryWithdrawPropagation {
 // already known, only a strictly higher revision takes effect; a revision that
 // is not higher returns ErrStaleRevision and leaves the advisory untouched.
 func (p *AdvisoryWithdrawPropagation) Publish(id string, revision int) error {
-	return errNotImplemented
+	if blank(id) {
+		return ErrAdvisoryNotFound
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	advisory, ok := p.advisories[id]
+	if ok && revision <= advisory.revision {
+		return ErrStaleRevision
+	}
+	if !ok {
+		advisory = &advisoryRecord{id: id}
+		p.advisories[id] = advisory
+	}
+
+	advisory.state = AdvisoryPublished
+	advisory.revision = revision
+	advisory.reason = ""
+	advisory.withdrawnAt = 0
+	advisory.events = append(advisory.events, Event{
+		AdvisoryID: id,
+		Kind:       EventPublished,
+		Revision:   revision,
+		Seq:        p.nextSeq(),
+	})
+	return nil
 }
 
 // Withdraw pulls a published advisory back, keeps the reason and time of the
@@ -115,7 +244,51 @@ func (p *AdvisoryWithdrawPropagation) Publish(id string, revision int) error {
 // an already withdrawn advisory is accepted and keeps the first reason, time
 // and audit trail.
 func (p *AdvisoryWithdrawPropagation) Withdraw(id, reason string, at int64) error {
-	return errNotImplemented
+	if blank(id) {
+		return ErrAdvisoryNotFound
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	advisory, ok := p.advisories[id]
+	if !ok {
+		return ErrAdvisoryNotFound
+	}
+	if advisory.state == AdvisoryDraft {
+		return ErrNotPublished
+	}
+	if blank(reason) {
+		return ErrReasonRequired
+	}
+	if at <= 0 {
+		return ErrInvalidTime
+	}
+	if advisory.state == AdvisoryWithdrawn {
+		return nil
+	}
+
+	advisory.state = AdvisoryWithdrawn
+	advisory.reason = reason
+	advisory.withdrawnAt = at
+	advisory.events = append(advisory.events, Event{
+		AdvisoryID: id,
+		Kind:       EventWithdrawn,
+		Revision:   advisory.revision,
+		Reason:     reason,
+		At:         at,
+		Seq:        p.nextSeq(),
+	})
+
+	for _, finding := range p.findings {
+		for _, link := range finding.links {
+			if link.active && link.advisoryID == id {
+				finding.pending = true
+				break
+			}
+		}
+	}
+	return nil
 }
 
 // Link attaches a finding to a published advisory. A blank finding returns
@@ -123,7 +296,42 @@ func (p *AdvisoryWithdrawPropagation) Withdraw(id, reason string, at int64) erro
 // an advisory that is not published returns ErrNotPublished and an active
 // duplicate link returns ErrLinkExists.
 func (p *AdvisoryWithdrawPropagation) Link(findingID, advisoryID string) error {
-	return errNotImplemented
+	if blank(findingID) {
+		return ErrFindingNotFound
+	}
+	if blank(advisoryID) {
+		return ErrAdvisoryNotFound
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	advisory, ok := p.advisories[advisoryID]
+	if !ok {
+		return ErrAdvisoryNotFound
+	}
+	if advisory.state != AdvisoryPublished {
+		return ErrNotPublished
+	}
+
+	finding, ok := p.findings[findingID]
+	if !ok {
+		finding = &findingRecord{id: findingID}
+		p.findings[findingID] = finding
+	}
+	for _, link := range finding.links {
+		if link.active && link.advisoryID == advisoryID {
+			return ErrLinkExists
+		}
+	}
+
+	finding.links = append(finding.links, linkRecord{
+		advisoryID: advisoryID,
+		revision:   advisory.revision,
+		active:     true,
+	})
+	finding.pending = false
+	return nil
 }
 
 // Unlink drops the active link between one finding and one advisory while the
@@ -131,7 +339,28 @@ func (p *AdvisoryWithdrawPropagation) Link(findingID, advisoryID string) error {
 // ErrFindingNotFound, an unknown advisory returns ErrAdvisoryNotFound and a
 // pair without an active link is a no-op.
 func (p *AdvisoryWithdrawPropagation) Unlink(findingID, advisoryID string) error {
-	return errNotImplemented
+	if blank(findingID) {
+		return ErrFindingNotFound
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	finding, ok := p.findings[findingID]
+	if !ok {
+		return ErrFindingNotFound
+	}
+	if _, ok := p.advisories[advisoryID]; !ok {
+		return ErrAdvisoryNotFound
+	}
+
+	for i := len(finding.links) - 1; i >= 0; i-- {
+		if finding.links[i].active && finding.links[i].advisoryID == advisoryID {
+			finding.links[i].active = false
+			break
+		}
+	}
+	return nil
 }
 
 // Reevaluate reports the judgement of a finding: FindingLinked while at least
@@ -140,56 +369,332 @@ func (p *AdvisoryWithdrawPropagation) Unlink(findingID, advisoryID string) error
 // remains. A blank or never registered finding returns ErrFindingNotFound; a
 // withdrawn advisory must not turn the lookup into a not-found error.
 func (p *AdvisoryWithdrawPropagation) Reevaluate(findingID string) (FindingState, error) {
-	return "", errNotImplemented
+	if blank(findingID) {
+		return "", ErrFindingNotFound
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	finding, ok := p.findings[findingID]
+	if !ok {
+		return "", ErrFindingNotFound
+	}
+	return p.findingState(finding), nil
 }
 
 // Status reports the state of one advisory. A blank or unknown number returns
 // ErrAdvisoryNotFound.
 func (p *AdvisoryWithdrawPropagation) Status(id string) (AdvisoryState, error) {
-	return "", errNotImplemented
+	if blank(id) {
+		return "", ErrAdvisoryNotFound
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	advisory, ok := p.advisories[id]
+	if !ok {
+		return "", ErrAdvisoryNotFound
+	}
+	return advisory.state, nil
 }
 
 // Findings lists, in ascending number order, the findings that still link to
 // the advisory, including the ones already waiting for a new judgement after a
 // withdraw. An unknown advisory has no findings.
 func (p *AdvisoryWithdrawPropagation) Findings(id string) []string {
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if _, ok := p.advisories[id]; !ok {
+		return []string{}
+	}
+
+	findings := make([]string, 0)
+	for findingID, finding := range p.findings {
+		for _, link := range finding.links {
+			if link.active && link.advisoryID == id {
+				findings = append(findings, findingID)
+				break
+			}
+		}
+	}
+	sort.Strings(findings)
+	return findings
 }
 
 // Events returns the audit trail of one advisory ordered by time and then by
 // sequence. An unknown advisory has no events.
 func (p *AdvisoryWithdrawPropagation) Events(id string) []Event {
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	advisory, ok := p.advisories[id]
+	if !ok {
+		return []Event{}
+	}
+	return sortedEvents(advisory.events)
 }
 
 // Nodes lists, in ascending order, every advisory number and every registered
 // finding number kept by the graph, including withdrawn advisories and
 // findings whose links were dropped.
 func (p *AdvisoryWithdrawPropagation) Nodes() []string {
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	nodes := make(map[string]struct{}, len(p.advisories)+len(p.findings))
+	for id := range p.advisories {
+		nodes[id] = struct{}{}
+	}
+	for id := range p.findings {
+		nodes[id] = struct{}{}
+	}
+	out := make([]string, 0, len(nodes))
+	for id := range nodes {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Edges lists the active advisory-to-finding links as {advisory, finding}
 // pairs in ascending order.
 func (p *AdvisoryWithdrawPropagation) Edges() [][2]string {
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	edges := make([][2]string, 0)
+	for findingID, finding := range p.findings {
+		for _, link := range finding.links {
+			if link.active {
+				edges = append(edges, [2]string{link.advisoryID, findingID})
+			}
+		}
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i][0] != edges[j][0] {
+			return edges[i][0] < edges[j][0]
+		}
+		return edges[i][1] < edges[j][1]
+	})
+	return edges
 }
 
 // Snapshot serializes the advisory states, revisions, withdraw reasons and
 // times, finding links and judgements of the graph.
 func (p *AdvisoryWithdrawPropagation) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	advisories := make([]snapshotAdvisory, 0, len(p.advisories))
+	for _, advisory := range p.advisories {
+		advisories = append(advisories, snapshotAdvisory{
+			ID:          advisory.id,
+			State:       advisory.state,
+			Revision:    advisory.revision,
+			Reason:      advisory.reason,
+			WithdrawnAt: advisory.withdrawnAt,
+			Events:      sortedEvents(advisory.events),
+		})
+	}
+	sort.Slice(advisories, func(i, j int) bool {
+		return advisories[i].ID < advisories[j].ID
+	})
+
+	findings := make([]snapshotFinding, 0, len(p.findings))
+	for _, finding := range p.findings {
+		links := make([]snapshotLink, 0, len(finding.links))
+		for _, link := range finding.links {
+			links = append(links, snapshotLink{
+				AdvisoryID: link.advisoryID,
+				Revision:   link.revision,
+				Active:     link.active,
+			})
+		}
+		findings = append(findings, snapshotFinding{
+			ID:      finding.id,
+			Pending: finding.pending,
+			Links:   links,
+		})
+	}
+	sort.Slice(findings, func(i, j int) bool {
+		return findings[i].ID < findings[j].ID
+	})
+
+	return json.Marshal(propagationSnapshot{
+		Version:    snapshotVersion,
+		NextSeq:    p.seq + 1,
+		Advisories: advisories,
+		Findings:   findings,
+	})
 }
 
 // Restore replaces the graph with the snapshot content. Data that cannot be
 // read is rejected with ErrInvalidSnapshot and leaves the current state
 // untouched.
 func (p *AdvisoryWithdrawPropagation) Restore(data []byte) error {
-	return errNotImplemented
+	var snapshot propagationSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return ErrInvalidSnapshot
+	}
+	if snapshot.Version != snapshotVersion || snapshot.NextSeq <= 0 {
+		return ErrInvalidSnapshot
+	}
+
+	advisories := make(map[string]*advisoryRecord, len(snapshot.Advisories))
+	maxSeq := int64(0)
+	seenSeq := make(map[int64]struct{})
+	for _, stored := range snapshot.Advisories {
+		if blank(stored.ID) {
+			return ErrInvalidSnapshot
+		}
+		if _, exists := advisories[stored.ID]; exists {
+			return ErrInvalidSnapshot
+		}
+		switch stored.State {
+		case AdvisoryDraft, AdvisoryPublished, AdvisoryWithdrawn:
+		default:
+			return ErrInvalidSnapshot
+		}
+
+		events := sortedEvents(stored.Events)
+		for _, event := range events {
+			if event.AdvisoryID != stored.ID || event.Seq <= 0 {
+				return ErrInvalidSnapshot
+			}
+			if event.Kind != EventPublished && event.Kind != EventWithdrawn {
+				return ErrInvalidSnapshot
+			}
+			if event.Kind == EventWithdrawn && (blank(event.Reason) || event.At <= 0) {
+				return ErrInvalidSnapshot
+			}
+			if _, exists := seenSeq[event.Seq]; exists {
+				return ErrInvalidSnapshot
+			}
+			seenSeq[event.Seq] = struct{}{}
+			if event.Seq > maxSeq {
+				maxSeq = event.Seq
+			}
+		}
+
+		if stored.State == AdvisoryWithdrawn {
+			if blank(stored.Reason) || stored.WithdrawnAt <= 0 {
+				return ErrInvalidSnapshot
+			}
+			foundCurrentWithdraw := false
+			for _, event := range events {
+				if event.Kind == EventWithdrawn && event.Reason == stored.Reason && event.At == stored.WithdrawnAt {
+					foundCurrentWithdraw = true
+					break
+				}
+			}
+			if !foundCurrentWithdraw {
+				return ErrInvalidSnapshot
+			}
+		}
+
+		advisories[stored.ID] = &advisoryRecord{
+			id:          stored.ID,
+			state:       stored.State,
+			revision:    stored.Revision,
+			reason:      stored.Reason,
+			withdrawnAt: stored.WithdrawnAt,
+			events:      events,
+		}
+	}
+
+	findings := make(map[string]*findingRecord, len(snapshot.Findings))
+	for _, stored := range snapshot.Findings {
+		if blank(stored.ID) {
+			return ErrInvalidSnapshot
+		}
+		if _, exists := findings[stored.ID]; exists {
+			return ErrInvalidSnapshot
+		}
+
+		finding := &findingRecord{id: stored.ID, pending: stored.Pending}
+		activeByAdvisory := make(map[string]struct{})
+		hasActiveWithdrawn := false
+		for _, storedLink := range stored.Links {
+			advisory, exists := advisories[storedLink.AdvisoryID]
+			if !exists {
+				return ErrInvalidSnapshot
+			}
+			if storedLink.Active {
+				if advisory.state == AdvisoryDraft {
+					return ErrInvalidSnapshot
+				}
+				if _, exists := activeByAdvisory[storedLink.AdvisoryID]; exists {
+					return ErrInvalidSnapshot
+				}
+				activeByAdvisory[storedLink.AdvisoryID] = struct{}{}
+				if advisory.state == AdvisoryWithdrawn {
+					hasActiveWithdrawn = true
+				}
+			}
+			if storedLink.Revision > advisory.revision {
+				return ErrInvalidSnapshot
+			}
+			finding.links = append(finding.links, linkRecord{
+				advisoryID: storedLink.AdvisoryID,
+				revision:   storedLink.Revision,
+				active:     storedLink.Active,
+			})
+		}
+		if hasActiveWithdrawn && !finding.pending {
+			return ErrInvalidSnapshot
+		}
+		findings[stored.ID] = finding
+	}
+
+	if snapshot.NextSeq < maxSeq+1 {
+		return ErrInvalidSnapshot
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.advisories = advisories
+	p.findings = findings
+	p.seq = snapshot.NextSeq - 1
+	return nil
 }
 
 // Stats summarizes advisories by state, findings by judgement, active links
 // and audit events.
 func (p *AdvisoryWithdrawPropagation) Stats() PropagationStats {
-	return PropagationStats{}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	stats := PropagationStats{
+		Advisories: len(p.advisories),
+		Findings:   len(p.findings),
+	}
+	for _, advisory := range p.advisories {
+		switch advisory.state {
+		case AdvisoryPublished:
+			stats.Published++
+		case AdvisoryWithdrawn:
+			stats.Withdrawn++
+		}
+		stats.Events += len(advisory.events)
+	}
+	for _, finding := range p.findings {
+		switch p.findingState(finding) {
+		case FindingLinked:
+			stats.Linked++
+		case FindingPending:
+			stats.Pending++
+		case FindingCleared:
+			stats.Cleared++
+		}
+		for _, link := range finding.links {
+			if link.active {
+				stats.Links++
+			}
+		}
+	}
+	return stats
 }
