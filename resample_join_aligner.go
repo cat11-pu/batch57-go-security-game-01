@@ -2,10 +2,9 @@ package task
 
 import (
 	"errors"
+	"math"
 	"sync"
 )
-
-var errNotImplemented = errors.New("not implemented")
 
 var (
 	// ErrPlanInvalid reports a join plan that is missing, malformed or not
@@ -117,68 +116,340 @@ type ResampleJoinAligner struct {
 
 // NewResampleJoinAligner creates an aligner whose group origin is zero.
 func NewResampleJoinAligner(cfg Config) *ResampleJoinAligner {
-	return &ResampleJoinAligner{padLimit: cfg.PadLimit, streams: make(map[string]*streamRecord)}
+	limit := cfg.PadLimit
+	if limit < 0 {
+		limit = 0
+	}
+	return &ResampleJoinAligner{padLimit: limit, streams: make(map[string]*streamRecord)}
+}
+
+func alignmentCounts(inputStart, origin int) (trim, pad int) {
+	switch {
+	case inputStart < origin:
+		return origin - inputStart, 0
+	case inputStart > origin:
+		return 0, inputStart - origin
+	default:
+		return 0, 0
+	}
 }
 
 // Prepare validates a stream identifier and input start, compares the input
 // start with the current group origin and returns the plan that aligns the
 // stream to that origin.
 func (a *ResampleJoinAligner) Prepare(streamID string, inputStart int) (JoinPlan, error) {
-	return JoinPlan{}, errNotImplemented
+	if streamID == "" || inputStart < 0 {
+		return JoinPlan{}, ErrPlanInvalid
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if _, ok := a.streams[streamID]; ok {
+		return JoinPlan{}, ErrStreamExists
+	}
+
+	origin := a.origin
+	trim, pad := alignmentCounts(inputStart, origin)
+	if pad > a.padLimit {
+		return JoinPlan{}, ErrPadLimit
+	}
+
+	a.streams[streamID] = &streamRecord{
+		streamID:   streamID,
+		state:      statePending,
+		inputStart: inputStart,
+		origin:     origin,
+		trim:       trim,
+		pad:        pad,
+	}
+
+	return JoinPlan{
+		StreamID:   streamID,
+		InputStart: inputStart,
+		Origin:     origin,
+		Trim:       trim,
+		Pad:        pad,
+	}, nil
 }
 
 // Join executes a plan. The plan must have been issued for a pending stream;
 // the leading trim or pad is settled against the group origin in effect when
 // the plan is submitted.
 func (a *ResampleJoinAligner) Join(plan JoinPlan) error {
-	return errNotImplemented
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if plan.StreamID == "" {
+		return ErrPlanInvalid
+	}
+	rec, ok := a.streams[plan.StreamID]
+	if !ok {
+		return ErrPlanInvalid
+	}
+	switch rec.state {
+	case stateCanceled:
+		return ErrJoinCanceled
+	case stateJoined:
+		return ErrStreamExists
+	}
+
+	if plan.InputStart < 0 || plan.Origin < 0 || plan.Trim < 0 || plan.Pad < 0 {
+		return ErrPlanInvalid
+	}
+
+	expectedTrim, expectedPad := alignmentCounts(plan.InputStart, plan.Origin)
+	if plan.Trim != expectedTrim || plan.Pad != expectedPad {
+		return ErrOriginMismatch
+	}
+
+	// The plan must be the one issued at Prepare time. Its stale origin and
+	// trim/pad counts are still accepted; they are recomputed below against
+	// the current group origin.
+	if plan.InputStart != rec.inputStart || plan.Origin != rec.origin ||
+		plan.Trim != rec.trim || plan.Pad != rec.pad {
+		return ErrPlanInvalid
+	}
+
+	trim, pad := alignmentCounts(rec.inputStart, a.origin)
+	if pad > a.padLimit {
+		return ErrPadLimit
+	}
+
+	rec.state = stateJoined
+	rec.origin = a.origin
+	rec.trim = trim
+	rec.pad = pad
+	rec.emitted = 0
+	rec.entered = true
+	return nil
 }
 
 // Cancel cancels a pending or joined stream and keeps its registered offset
 // queryable. Repeated cancellation is harmless.
 func (a *ResampleJoinAligner) Cancel(streamID string) error {
-	return errNotImplemented
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	rec, ok := a.streams[streamID]
+	if !ok {
+		return ErrStreamNotFound
+	}
+	rec.state = stateCanceled
+	return nil
 }
 
 // Offset reports the registered offset of one stream.
 func (a *ResampleJoinAligner) Offset(streamID string) (JoinOffset, bool) {
-	return JoinOffset{}, false
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	rec, ok := a.streams[streamID]
+	if !ok {
+		return JoinOffset{}, false
+	}
+	return JoinOffset{
+		StreamID: rec.streamID,
+		Origin:   rec.origin,
+		Trim:     rec.trim,
+		Pad:      rec.pad,
+	}, true
 }
 
 // Emitted reports how many output samples one stream has emitted since it
 // joined, or -1 when the stream is unknown.
 func (a *ResampleJoinAligner) Emitted(streamID string) int {
-	return 0
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	rec, ok := a.streams[streamID]
+	if !ok {
+		return -1
+	}
+	return rec.emitted
 }
 
 // Origin reports the next output sample number of the group.
 func (a *ResampleJoinAligner) Origin() int {
-	return 0
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.origin
 }
 
 // Advance moves the group origin forward and counts the same number of
 // emitted samples for every joined stream.
 func (a *ResampleJoinAligner) Advance(frames int) error {
-	return errNotImplemented
+	if frames < 0 {
+		return ErrOriginMismatch
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if frames > math.MaxInt-a.origin {
+		return ErrOriginMismatch
+	}
+	a.origin += frames
+	for _, rec := range a.streams {
+		if rec.state == stateJoined {
+			rec.emitted += frames
+		}
+	}
+	return nil
 }
 
 // SetPadLimit replaces the silence limit used by later plans.
 func (a *ResampleJoinAligner) SetPadLimit(n int) error {
-	return errNotImplemented
+	if n < 0 {
+		return ErrPadLimit
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.padLimit = n
+	return nil
+}
+
+func (a *ResampleJoinAligner) statsLocked() Stats {
+	var stats Stats
+	stats.Streams = len(a.streams)
+	for _, rec := range a.streams {
+		if rec.state == stateJoined {
+			stats.Joined++
+		}
+		if rec.entered {
+			if rec.trim > 0 {
+				stats.Trimmed++
+			}
+			if rec.pad > 0 {
+				stats.Padded++
+			}
+		}
+		if rec.state == stateCanceled {
+			stats.Canceled++
+		}
+	}
+	return stats
 }
 
 // Snapshot returns a copy of the group origin, the pad limit and every
 // stream record with its registered offset.
 func (a *ResampleJoinAligner) Snapshot() (Snapshot, error) {
-	return Snapshot{}, errNotImplemented
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	stats := a.statsLocked()
+	snap := Snapshot{
+		Origin:   a.origin,
+		PadLimit: a.padLimit,
+		Trimmed:  stats.Trimmed,
+		Padded:   stats.Padded,
+		Streams:  make([]StreamEntry, 0, len(a.streams)),
+	}
+	for _, rec := range a.streams {
+		snap.Streams = append(snap.Streams, StreamEntry{
+			StreamID:   rec.streamID,
+			State:      rec.state,
+			InputStart: rec.inputStart,
+			Origin:     rec.origin,
+			Trim:       rec.trim,
+			Pad:        rec.pad,
+			Emitted:    rec.emitted,
+			Entered:    rec.entered,
+		})
+	}
+	return snap, nil
+}
+
+func validState(state string) bool {
+	switch state {
+	case statePending, stateJoined, stateCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *ResampleJoinAligner) validateSnapshot(s Snapshot) error {
+	if s.Origin < 0 || s.PadLimit < 0 || s.Trimmed < 0 || s.Padded < 0 {
+		return ErrInvalidSnapshot
+	}
+
+	seen := make(map[string]struct{}, len(s.Streams))
+	for _, entry := range s.Streams {
+		if entry.StreamID == "" {
+			return ErrInvalidSnapshot
+		}
+		if _, ok := seen[entry.StreamID]; ok {
+			return ErrInvalidSnapshot
+		}
+		seen[entry.StreamID] = struct{}{}
+
+		if !validState(entry.State) {
+			return ErrInvalidSnapshot
+		}
+		if entry.InputStart < 0 || entry.Origin < 0 || entry.Trim < 0 ||
+			entry.Pad < 0 || entry.Emitted < 0 {
+			return ErrInvalidSnapshot
+		}
+
+		expectedTrim, expectedPad := alignmentCounts(entry.InputStart, entry.Origin)
+		if entry.Trim != expectedTrim || entry.Pad != expectedPad {
+			return ErrInvalidSnapshot
+		}
+
+		switch entry.State {
+		case statePending:
+			if entry.Entered || entry.Emitted != 0 {
+				return ErrInvalidSnapshot
+			}
+		case stateJoined:
+			if !entry.Entered || entry.Emitted != s.Origin-entry.Origin {
+				return ErrInvalidSnapshot
+			}
+		case stateCanceled:
+			if !entry.Entered && entry.Emitted != 0 {
+				return ErrInvalidSnapshot
+			}
+			if entry.Entered && entry.Emitted > s.Origin-entry.Origin {
+				return ErrInvalidSnapshot
+			}
+		}
+	}
+	return nil
 }
 
 // Restore replaces the aligner state with snapshot content.
 func (a *ResampleJoinAligner) Restore(s Snapshot) error {
-	return errNotImplemented
+	if err := a.validateSnapshot(s); err != nil {
+		return err
+	}
+
+	streams := make(map[string]*streamRecord, len(s.Streams))
+	for _, entry := range s.Streams {
+		streams[entry.StreamID] = &streamRecord{
+			streamID:   entry.StreamID,
+			state:      entry.State,
+			inputStart: entry.InputStart,
+			origin:     entry.Origin,
+			trim:       entry.Trim,
+			pad:        entry.Pad,
+			emitted:    entry.Emitted,
+			entered:    entry.Entered,
+		}
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.origin = s.Origin
+	a.padLimit = s.PadLimit
+	a.streams = streams
+	return nil
 }
 
 // Stats summarizes the known streams and their registered alignment.
 func (a *ResampleJoinAligner) Stats() Stats {
-	return Stats{}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.statsLocked()
 }
