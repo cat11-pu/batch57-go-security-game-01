@@ -1,10 +1,15 @@
 package task
 
-import "errors"
-
-// errNotImplemented is returned by every entry point until the binding,
-// consumption and expiry behaviour of the state registry is implemented.
-var errNotImplemented = errors.New("not implemented")
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"sort"
+	"sync"
+)
 
 var (
 	// ErrStateUnknown reports a state string that is not registered, for
@@ -55,68 +60,243 @@ type PinStats struct {
 // provider, a browser session and a callback address, and validates callbacks
 // against those bindings.
 type OidcStateProviderPin struct {
+	mu        sync.RWMutex
 	ttlTicks  int
 	maxStates int
+	states    map[string]Binding
+	expired   int
 }
 
 // NewOidcStateProviderPin creates a pin registry with a liveness window in
 // logical ticks and a hard ceiling on the number of registered states.
 func NewOidcStateProviderPin(ttlTicks int, maxStates int) *OidcStateProviderPin {
-	return &OidcStateProviderPin{ttlTicks: ttlTicks, maxStates: maxStates}
+	return &OidcStateProviderPin{
+		ttlTicks:  ttlTicks,
+		maxStates: maxStates,
+		states:    make(map[string]Binding),
+	}
 }
 
 // Issue creates a fresh state string bound to one provider, browser session
 // and callback address, and records the logical tick it was issued at.
 func (p *OidcStateProviderPin) Issue(providerID, browserID, redirectURI string, tick int64) (string, error) {
-	return "", errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if len(p.states) >= p.maxStates {
+		return "", ErrStateLimit
+	}
+
+	for attempt := 0; attempt < 16; attempt++ {
+		var raw [32]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return "", err
+		}
+		state := hex.EncodeToString(raw[:])
+		if _, exists := p.states[state]; exists {
+			continue
+		}
+
+		binding := Binding{
+			State:       state,
+			ProviderID:  providerID,
+			BrowserID:   browserID,
+			RedirectURI: redirectURI,
+			IssuedAt:    tick,
+			ExpiresAt:   tick + int64(p.ttlTicks),
+		}
+		p.states[state] = binding
+		return state, nil
+	}
+	return "", errors.New("cannot generate a unique state")
 }
 
 // Consume accepts a callback for the state string once, provided the provider
 // and browser match the binding recorded at issue time.
 func (p *OidcStateProviderPin) Consume(state, providerID, browserID string, tick int64) (Binding, error) {
-	return Binding{}, errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	binding, ok := p.states[state]
+	if !ok {
+		return Binding{}, ErrStateUnknown
+	}
+	if binding.Consumed {
+		return Binding{}, ErrStateConsumed
+	}
+	if tick >= binding.ExpiresAt {
+		return Binding{}, ErrStateExpired
+	}
+	if binding.ProviderID != providerID {
+		return Binding{}, ErrProviderMismatch
+	}
+	if binding.BrowserID != browserID {
+		return Binding{}, ErrBrowserMismatch
+	}
+
+	binding.Consumed = true
+	p.states[state] = binding
+	return binding, nil
 }
 
 // Peek reports the binding of a state string without consuming it.
 func (p *OidcStateProviderPin) Peek(state string) (Binding, error) {
-	return Binding{}, errNotImplemented
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	binding, ok := p.states[state]
+	if !ok {
+		return Binding{}, ErrStateUnknown
+	}
+	return binding, nil
 }
 
 // CheckRedirect validates a callback address against the address recorded when
 // the state string was issued.
 func (p *OidcStateProviderPin) CheckRedirect(state, redirectURI string) error {
-	return errNotImplemented
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	binding, ok := p.states[state]
+	if !ok {
+		return ErrStateUnknown
+	}
+	if binding.Consumed {
+		return ErrStateConsumed
+	}
+	if binding.RedirectURI != redirectURI {
+		return ErrCallbackMismatch
+	}
+	return nil
 }
 
 // Expire sweeps the states whose liveness window has passed and returns how
 // many states were removed.
 func (p *OidcStateProviderPin) Expire(tick int64) int {
-	return 0
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	expired := 0
+	for state, binding := range p.states {
+		if binding.Consumed || tick < binding.ExpiresAt {
+			continue
+		}
+		delete(p.states, state)
+		expired++
+	}
+	p.expired += expired
+	return expired
 }
 
 // RevokeBrowser removes every unconsumed state of one browser session and
 // returns how many states were removed.
 func (p *OidcStateProviderPin) RevokeBrowser(browserID string) int {
-	return 0
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	revoked := 0
+	for state, binding := range p.states {
+		if binding.Consumed || binding.BrowserID != browserID {
+			continue
+		}
+		delete(p.states, state)
+		revoked++
+	}
+	return revoked
 }
 
 // Count reports how many states are currently registered.
 func (p *OidcStateProviderPin) Count() int {
-	return 0
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return len(p.states)
 }
 
 // Stats summarizes registered states by consumption and expiry.
 func (p *OidcStateProviderPin) Stats() PinStats {
-	return PinStats{}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	stats := PinStats{States: len(p.states), Expired: p.expired}
+	for _, binding := range p.states {
+		if binding.Consumed {
+			stats.Consumed++
+		} else {
+			stats.Pending++
+		}
+	}
+	return stats
+}
+
+const snapshotVersion = 1
+
+type statePinSnapshot struct {
+	Version   int       `json:"version"`
+	TTLTicks  int       `json:"ttl_ticks"`
+	MaxStates int       `json:"max_states"`
+	Expired   int       `json:"expired"`
+	States    []Binding `json:"states"`
 }
 
 // Snapshot serializes the bindings, consumption marks, issue ticks and the
 // registry policy of the pin.
 func (p *OidcStateProviderPin) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	p.mu.RLock()
+	snapshot := statePinSnapshot{
+		Version:   snapshotVersion,
+		TTLTicks:  p.ttlTicks,
+		MaxStates: p.maxStates,
+		Expired:   p.expired,
+		States:    make([]Binding, 0, len(p.states)),
+	}
+	for _, binding := range p.states {
+		snapshot.States = append(snapshot.States, binding)
+	}
+	p.mu.RUnlock()
+
+	sort.Slice(snapshot.States, func(i, j int) bool {
+		return snapshot.States[i].State < snapshot.States[j].State
+	})
+	return json.Marshal(snapshot)
 }
 
 // Restore replaces the pin state with the snapshot content.
 func (p *OidcStateProviderPin) Restore(data []byte) error {
-	return errNotImplemented
+	var snapshot statePinSnapshot
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&snapshot); err != nil {
+		return ErrInvalidSnapshot
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return ErrInvalidSnapshot
+	}
+	if snapshot.Version != snapshotVersion ||
+		snapshot.Expired < 0 ||
+		snapshot.MaxStates < 0 ||
+		len(snapshot.States) > snapshot.MaxStates {
+		return ErrInvalidSnapshot
+	}
+
+	states := make(map[string]Binding, len(snapshot.States))
+	for _, binding := range snapshot.States {
+		if binding.State == "" {
+			return ErrInvalidSnapshot
+		}
+		if _, exists := states[binding.State]; exists {
+			return ErrInvalidSnapshot
+		}
+		if binding.ExpiresAt != binding.IssuedAt+int64(snapshot.TTLTicks) {
+			return ErrInvalidSnapshot
+		}
+		states[binding.State] = binding
+	}
+
+	p.mu.Lock()
+	p.ttlTicks = snapshot.TTLTicks
+	p.maxStates = snapshot.MaxStates
+	p.states = states
+	p.expired = snapshot.Expired
+	p.mu.Unlock()
+	return nil
 }
