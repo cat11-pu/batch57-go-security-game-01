@@ -1,8 +1,10 @@
 package task
 
-import "errors"
-
-var errNotImplemented = errors.New("not implemented")
+import (
+	"errors"
+	"sort"
+	"sync"
+)
 
 var (
 	// ErrInvalidPid reports a pid that cannot name an isolatable process.
@@ -75,68 +77,261 @@ type Stats struct {
 // retained exit record without consuming it; reaping consumes it at most once
 // and every copy name of a slip observes the same record.
 type PidfdExitPeek struct {
+	mu      sync.Mutex
+	slips   map[int]*slip
+	peeks   int
+	nextSeq int
+}
+
+// slip is the mutable state behind one exit slip.
+type slip struct {
+	pid    int
+	status SlipStatus
+	code   int
+	seq    int
+	peeks  int
+	copies []string
 }
 
 // NewPidfdExitPeek creates an empty peek table.
 func NewPidfdExitPeek() *PidfdExitPeek {
-	return &PidfdExitPeek{}
+	return &PidfdExitPeek{slips: make(map[int]*slip)}
 }
 
 // Open registers an exit slip for pid. Opening an already registered pid is
 // a no-op that keeps the existing slip and its record.
 func (p *PidfdExitPeek) Open(pid int) error {
-	return errNotImplemented
+	if pid <= 0 {
+		return ErrInvalidPid
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.slips[pid]; ok {
+		return nil
+	}
+	p.nextSeq++
+	p.slips[pid] = &slip{pid: pid, status: Waiting, seq: p.nextSeq}
+	return nil
 }
 
 // MarkExited writes the exit record of pid and makes its slip ready. The
 // first exit code wins; later marks never overwrite it.
 func (p *PidfdExitPeek) MarkExited(pid, code int) error {
-	return errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.slips[pid]
+	if !ok {
+		return ErrSlipNotFound
+	}
+	if s.status != Waiting {
+		return nil
+	}
+	s.code = code
+	s.status = Exited
+	return nil
 }
 
 // Peek reports the retained exit record of pid without consuming it.
 func (p *PidfdExitPeek) Peek(pid int) (ExitInfo, bool, error) {
-	return ExitInfo{}, false, errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.slips[pid]
+	if !ok {
+		return ExitInfo{}, false, ErrSlipNotFound
+	}
+	switch s.status {
+	case Waiting:
+		return ExitInfo{}, false, ErrNotExited
+	case Reaped:
+		return ExitInfo{}, false, ErrAlreadyReaped
+	}
+	s.peeks++
+	p.peeks++
+	return ExitInfo{Pid: s.pid, Code: s.code, Seq: s.seq}, true, nil
 }
 
 // Reap consumes the retained exit record of pid once and reports it.
 func (p *PidfdExitPeek) Reap(pid int) (ExitInfo, error) {
-	return ExitInfo{}, errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.slips[pid]
+	if !ok {
+		return ExitInfo{}, ErrSlipNotFound
+	}
+	switch s.status {
+	case Waiting:
+		return ExitInfo{}, ErrNotExited
+	case Reaped:
+		return ExitInfo{}, ErrAlreadyReaped
+	}
+	s.status = Reaped
+	return ExitInfo{Pid: s.pid, Code: s.code, Seq: s.seq}, nil
 }
 
 // Dup registers one more copy name on the slip of pid.
 func (p *PidfdExitPeek) Dup(pid int, copyName string) error {
-	return errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.slips[pid]
+	if !ok {
+		return ErrSlipNotFound
+	}
+	if copyName == "" {
+		return ErrCopyUnknown
+	}
+	for _, name := range s.copies {
+		if name == copyName {
+			return ErrCopyUnknown
+		}
+	}
+	s.copies = append(s.copies, copyName)
+	return nil
 }
 
 // CloseCopy removes one copy name from the slip of pid without touching the
 // slip or its exit record.
 func (p *PidfdExitPeek) CloseCopy(pid int, copyName string) error {
-	return errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.slips[pid]
+	if !ok {
+		return ErrSlipNotFound
+	}
+	for i, name := range s.copies {
+		if name == copyName {
+			s.copies = append(s.copies[:i], s.copies[i+1:]...)
+			return nil
+		}
+	}
+	return ErrCopyUnknown
 }
 
 // Status reports the slip stage of pid.
 func (p *PidfdExitPeek) Status(pid int) (SlipStatus, bool) {
-	return SlipStatus(""), false
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.slips[pid]
+	if !ok {
+		return SlipStatus(""), false
+	}
+	return s.status, true
 }
 
 // Copies reports how many copy names are registered on the slip of pid.
 func (p *PidfdExitPeek) Copies(pid int) int {
-	return 0
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.slips[pid]
+	if !ok {
+		return 0
+	}
+	return len(s.copies)
 }
 
 // Snapshot serializes the slips, exit records, copy table, peek count and
 // exit sequence of the peek table.
 func (p *PidfdExitPeek) Snapshot() (Snapshot, error) {
-	return Snapshot{}, errNotImplemented
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pids := make([]int, 0, len(p.slips))
+	for pid := range p.slips {
+		pids = append(pids, pid)
+	}
+	sort.Ints(pids)
+	snap := Snapshot{
+		Slips:   make([]SlipRecord, 0, len(pids)),
+		Peeks:   p.peeks,
+		NextSeq: p.nextSeq,
+	}
+	for _, pid := range pids {
+		s := p.slips[pid]
+		snap.Slips = append(snap.Slips, SlipRecord{
+			Pid:    s.pid,
+			Status: s.status,
+			Code:   s.code,
+			Seq:    s.seq,
+			Peeks:  s.peeks,
+		})
+		if len(s.copies) > 0 {
+			if snap.CopyTable == nil {
+				snap.CopyTable = make(map[int][]string)
+			}
+			snap.CopyTable[pid] = append([]string(nil), s.copies...)
+		}
+	}
+	return snap, nil
 }
 
 // Restore replaces the peek table state with the snapshot content.
 func (p *PidfdExitPeek) Restore(s Snapshot) error {
-	return errNotImplemented
+	if s.Peeks < 0 || s.NextSeq < 0 {
+		return ErrInvalidSnapshot
+	}
+	slips := make(map[int]*slip, len(s.Slips))
+	for _, rec := range s.Slips {
+		if rec.Pid <= 0 || rec.Seq <= 0 || rec.Peeks < 0 {
+			return ErrInvalidSnapshot
+		}
+		switch rec.Status {
+		case Waiting, Exited, Reaped:
+		default:
+			return ErrInvalidSnapshot
+		}
+		if _, dup := slips[rec.Pid]; dup {
+			return ErrInvalidSnapshot
+		}
+		if rec.Seq > s.NextSeq {
+			return ErrInvalidSnapshot
+		}
+		slips[rec.Pid] = &slip{
+			pid:    rec.Pid,
+			status: rec.Status,
+			code:   rec.Code,
+			seq:    rec.Seq,
+			peeks:  rec.Peeks,
+		}
+	}
+	for pid, names := range s.CopyTable {
+		target, ok := slips[pid]
+		if !ok {
+			return ErrInvalidSnapshot
+		}
+		seen := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			if name == "" {
+				return ErrInvalidSnapshot
+			}
+			if _, dup := seen[name]; dup {
+				return ErrInvalidSnapshot
+			}
+			seen[name] = struct{}{}
+		}
+		target.copies = append([]string(nil), names...)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.slips = slips
+	p.peeks = s.Peeks
+	p.nextSeq = s.NextSeq
+	return nil
 }
 
 // Stats summarizes slips, stages, peeks and copy registrations.
 func (p *PidfdExitPeek) Stats() Stats {
-	return Stats{}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	stats := Stats{Slips: len(p.slips), Peeks: p.peeks}
+	for _, s := range p.slips {
+		switch s.status {
+		case Exited:
+			stats.Exited++
+		case Reaped:
+			stats.Reaped++
+		}
+		if s.status != Reaped {
+			stats.Active++
+		}
+		stats.Copies += len(s.copies)
+	}
+	return stats
 }
