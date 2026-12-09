@@ -74,7 +74,9 @@ func NewTokenPool(cfg Config) (*TokenPool, error) {
 	return nil, errNotImplemented
 }
 
-// RegisterTenant creates a tenant with a positive quota at generation zero.
+// RegisterTenant creates a tenant with a positive quota. A name that was seen
+// before keeps its generation floor, so a tenant dropped by a partial snapshot
+// can never be registered again under an older generation.
 func (p *TokenPool) RegisterTenant(name string, quota int64) error {
 	return errNotImplemented
 }
@@ -115,8 +117,10 @@ func (p *TokenPool) Snapshot() ([]byte, error) {
 
 // Restore validates the entire snapshot into a temporary state and swaps it in
 // only on success. A failed Restore changes nothing, not even a counter. The
-// generation fence memory and the token id high-water mark never regress, so a
-// snapshot taken before a fence can never resurrect the fenced generation.
+// document may cover only part of the live tenants: missing tenants are simply
+// dropped, while the generation fence memory and the token id high-water mark
+// never regress, so an older snapshot can never resurrect a fenced generation
+// and a dropped tenant gets its old floor back when it is registered again.
 func (p *TokenPool) Restore(data []byte) error {
 	return errNotImplemented
 }

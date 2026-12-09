@@ -199,7 +199,7 @@ func TestRegisterTenantRejectsBlankDuplicateAndCapacity(t *testing.T) {
 	}
 }
 
-func TestAcquireTokenRejectsUnknownTenantAndInvalidCost(t *testing.T) {
+func TestAcquireTokenRejectsBadTenantCostAndTTL(t *testing.T) {
 	p := newTestPool(t, testConfig())
 	if _, err := p.AcquireToken("ghost", 0, 1, 1, 0); !errors.Is(err, impl.ErrTenantUnknown) {
 		t.Fatalf("unknown tenant: got %v", err)
@@ -217,42 +217,39 @@ func TestAcquireTokenRejectsUnknownTenantAndInvalidCost(t *testing.T) {
 	if st := mustTenantState(t, p, "alpha"); st.Reserved != 0 || st.ActiveTokens != 0 {
 		t.Fatalf("rejected acquires changed tenant state: %+v", st)
 	}
-	stats := p.Stats()
-	if stats.Rejected != 4 || stats.Acquired != 0 || stats.ActiveTokens != 0 {
-		t.Fatalf("stats after rejected acquires: %+v", stats)
+	if got := p.Stats().Rejected; got != 4 || p.Stats().Acquired != 0 {
+		t.Fatalf("stats after rejected acquires: %+v", p.Stats())
 	}
-}
 
-func TestAcquireTokenRejectsInvalidTTLAndOverflow(t *testing.T) {
 	cfg := testConfig()
 	cfg.MaxTTL = 10
-	p := newTestPool(t, cfg)
-	mustTenant(t, p, "alpha", 10)
-	if _, err := p.AcquireToken("alpha", 0, 1, 0, 0); !errors.Is(err, impl.ErrTTLInvalid) {
+	q := newTestPool(t, cfg)
+	mustTenant(t, q, "alpha", 10)
+	if _, err := q.AcquireToken("alpha", 0, 1, 0, 0); !errors.Is(err, impl.ErrTTLInvalid) {
 		t.Fatalf("zero ttl: got %v", err)
 	}
-	if _, err := p.AcquireToken("alpha", 0, 1, 11, 0); !errors.Is(err, impl.ErrTTLInvalid) {
+	if _, err := q.AcquireToken("alpha", 0, 1, 11, 0); !errors.Is(err, impl.ErrTTLInvalid) {
 		t.Fatalf("over max ttl: got %v", err)
 	}
 	max := ^uint64(0)
-	if _, err := p.AcquireToken("alpha", 0, 1, 10, max-5); !errors.Is(err, impl.ErrTTLInvalid) {
+	if _, err := q.AcquireToken("alpha", 0, 1, 10, max-5); !errors.Is(err, impl.ErrTTLInvalid) {
 		t.Fatalf("overflowing deadline: got %v", err)
 	}
-	id := mustAcquire(t, p, "alpha", 0, 1, 10, max-10)
-	if tok := mustTokenState(t, p, id); tok.Deadline != max {
+	id := mustAcquire(t, q, "alpha", 0, 1, 10, max-10)
+	if tok := mustTokenState(t, q, id); tok.Deadline != max {
 		t.Fatalf("deadline=%d, want %d", tok.Deadline, max)
 	}
-	if err := p.RenewToken(id, 0, 2, max-1); !errors.Is(err, impl.ErrTTLInvalid) {
+	if err := q.RenewToken(id, 0, 2, max-1); !errors.Is(err, impl.ErrTTLInvalid) {
 		t.Fatalf("overflowing renewal: got %v", err)
 	}
-	if err := p.RenewToken(id, 0, 1, max-1); err != nil {
+	if err := q.RenewToken(id, 0, 1, max-1); err != nil {
 		t.Fatalf("renewal that exactly reaches the maximum: %v", err)
 	}
-	if n := p.ReclaimExpired(max); n != 1 {
+	if n := q.ReclaimExpired(max); n != 1 {
 		t.Fatalf("ReclaimExpired(max)=%d, want 1", n)
 	}
-	if got := p.Stats().Rejected; got != 4 {
-		t.Fatalf("rejected=%d, want 4", got)
+	if got := q.Stats().Rejected; got != 4 {
+		t.Fatalf("ttl pool rejected=%d, want 4", got)
 	}
 }
 
@@ -332,9 +329,12 @@ func TestAcquireTokenRejectsStaleAndFutureGeneration(t *testing.T) {
 	}
 }
 
-func TestReleaseTokenFreesQuotaOnce(t *testing.T) {
+func TestReleaseTokenFreesQuotaOnceAndRejectsReuse(t *testing.T) {
 	p := newTestPool(t, testConfig())
 	mustTenant(t, p, "alpha", 10)
+	if err := p.ReleaseToken(404); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("unknown token: got %v", err)
+	}
 	first := mustAcquire(t, p, "alpha", 0, 10, 5, 0)
 	mustRelease(t, p, first)
 	st := mustTenantState(t, p, "alpha")
@@ -345,26 +345,12 @@ func TestReleaseTokenFreesQuotaOnce(t *testing.T) {
 	if tok.Active || tok.Closed != "released" {
 		t.Fatalf("released token state: %+v", tok)
 	}
-	stats := p.Stats()
-	if stats.Released != 1 || stats.ActiveTokens != 0 || stats.Reserved != 0 || stats.Rejected != 0 {
-		t.Fatalf("stats after release: %+v", stats)
+	if err := p.ReleaseToken(first); !errors.Is(err, impl.ErrTokenReleased) {
+		t.Fatalf("double release: got %v", err)
 	}
 	second := mustAcquire(t, p, "alpha", 0, 10, 5, 0)
 	if second <= first {
 		t.Fatalf("token ids must never be recycled: %d then %d", first, second)
-	}
-}
-
-func TestReleaseTokenRejectsUnknownClosedAndSuperseded(t *testing.T) {
-	p := newTestPool(t, testConfig())
-	mustTenant(t, p, "alpha", 10)
-	if err := p.ReleaseToken(404); !errors.Is(err, impl.ErrTokenUnknown) {
-		t.Fatalf("unknown token: got %v", err)
-	}
-	id := mustAcquire(t, p, "alpha", 0, 4, 10, 0)
-	mustRelease(t, p, id)
-	if err := p.ReleaseToken(id); !errors.Is(err, impl.ErrTokenReleased) {
-		t.Fatalf("double release: got %v", err)
 	}
 	mustFence(t, p, "alpha", 2)
 	fenced := mustAcquire(t, p, "alpha", 2, 3, 10, 0)
@@ -372,15 +358,15 @@ func TestReleaseTokenRejectsUnknownClosedAndSuperseded(t *testing.T) {
 	if err := p.ReleaseToken(fenced); !errors.Is(err, impl.ErrTokenReleased) {
 		t.Fatalf("release of a superseded token: got %v", err)
 	}
-	st := mustTenantState(t, p, "alpha")
-	if st.Reserved != 0 || st.ActiveTokens != 0 {
+	if st := mustTenantState(t, p, "alpha"); st.Reserved != 0 || st.ActiveTokens != 0 {
 		t.Fatalf("closed tokens leaked quota: %+v", st)
 	}
-	if p.Stats().Released != 1 {
-		t.Fatalf("released=%d, want exactly 1", p.Stats().Released)
+	stats := p.Stats()
+	if stats.Released != 1 {
+		t.Fatalf("released=%d, want exactly 1", stats.Released)
 	}
-	if got := p.Stats().Rejected; got != 3 {
-		t.Fatalf("rejected=%d, want 3", got)
+	if stats.Rejected != 3 {
+		t.Fatalf("rejected=%d, want 3", stats.Rejected)
 	}
 }
 
@@ -472,7 +458,7 @@ func TestRenewTokenAtDeadlineLazilyExpires(t *testing.T) {
 	mustAcquire(t, p, "alpha", 0, 10, 5, 15)
 }
 
-func TestAdvanceGenerationFencesActiveTokens(t *testing.T) {
+func TestAdvanceGenerationFencesAndRejectsRegress(t *testing.T) {
 	p := newTestPool(t, testConfig())
 	mustTenant(t, p, "alpha", 10)
 	first := mustAcquire(t, p, "alpha", 0, 2, 10, 0)
@@ -492,30 +478,24 @@ func TestAdvanceGenerationFencesActiveTokens(t *testing.T) {
 	if stats.GenerationHops != 1 || stats.ActiveTokens != 0 || stats.Reserved != 0 || stats.Released != 0 {
 		t.Fatalf("stats after fence: %+v", stats)
 	}
-	mustAcquire(t, p, "alpha", 5, 5, 10, 0)
-	if _, err := p.AcquireToken("alpha", 5, 6, 10, 0); !errors.Is(err, impl.ErrQuotaExhausted) {
-		t.Fatalf("quota after fence: got %v", err)
-	}
-}
-
-func TestAdvanceGenerationRejectsRegressAndUnknownTenant(t *testing.T) {
-	p := newTestPool(t, testConfig())
-	mustTenant(t, p, "alpha", 10)
-	mustFence(t, p, "alpha", 4)
-	if err := p.AdvanceGeneration("alpha", 4); !errors.Is(err, impl.ErrGenerationRegress) {
+	if err := p.AdvanceGeneration("alpha", 5); !errors.Is(err, impl.ErrGenerationRegress) {
 		t.Fatalf("same generation: got %v", err)
 	}
-	if err := p.AdvanceGeneration("alpha", 3); !errors.Is(err, impl.ErrGenerationRegress) {
+	if err := p.AdvanceGeneration("alpha", 4); !errors.Is(err, impl.ErrGenerationRegress) {
 		t.Fatalf("lower generation: got %v", err)
 	}
 	if err := p.AdvanceGeneration("ghost", 9); !errors.Is(err, impl.ErrTenantUnknown) {
 		t.Fatalf("unknown tenant: got %v", err)
 	}
-	if st := mustTenantState(t, p, "alpha"); st.Generation != 4 {
-		t.Fatalf("generation=%d after rejected fences, want 4", st.Generation)
+	if st := mustTenantState(t, p, "alpha"); st.Generation != 5 {
+		t.Fatalf("generation=%d after rejected fences, want 5", st.Generation)
 	}
-	if p.Stats().GenerationHops != 1 || p.Stats().Rejected != 3 {
-		t.Fatalf("stats: %+v", p.Stats())
+	mustAcquire(t, p, "alpha", 5, 5, 10, 0)
+	if _, err := p.AcquireToken("alpha", 5, 6, 10, 0); !errors.Is(err, impl.ErrQuotaExhausted) {
+		t.Fatalf("quota after fence: got %v", err)
+	}
+	if p.Stats().GenerationHops != 1 || p.Stats().Rejected != 4 {
+		t.Fatalf("final stats: %+v", p.Stats())
 	}
 }
 
@@ -682,15 +662,30 @@ func TestRestoreRejectsVersionMismatch(t *testing.T) {
 func TestRestoreRejectsReservedMismatchAndDuplicateTenant(t *testing.T) {
 	p := newTestPool(t, testConfig())
 	mustTenant(t, p, "alpha", 10)
-	mustAcquire(t, p, "alpha", 0, 4, 10, 0)
+	mustTenant(t, p, "beta", 10)
+	mustAcquire(t, p, "alpha", 0, 2, 10, 0)
+	mustAcquire(t, p, "alpha", 0, 3, 10, 0)
+	mustAcquire(t, p, "beta", 0, 4, 10, 0)
 	good := mustSnapshot(t, p)
+	parsed := parseSnapshot(t, good)
+	if len(parsed.Tenants) != 2 || parsed.Tenants[0].Reserved != 5 || parsed.Tenants[1].Reserved != 4 {
+		t.Fatalf("unexpected snapshot tenants: %+v", parsed.Tenants)
+	}
+	if len(parsed.Tokens) != 3 {
+		t.Fatalf("unexpected snapshot tokens: %+v", parsed.Tokens)
+	}
 	cases := []struct {
 		name   string
 		mutate func(*rawDoc)
 	}{
-		{"reserved above token sum", func(doc *rawDoc) { doc.Tenants[0].Reserved = 5 }},
+		{"alpha reserved above its own token sum", func(doc *rawDoc) { doc.Tenants[0].Reserved = 6 }},
+		{"beta reserved below its own token sum", func(doc *rawDoc) { doc.Tenants[1].Reserved = 3 }},
+		{"cross-tenant shuffle keeps the global sum", func(doc *rawDoc) {
+			doc.Tenants[0].Reserved = 6
+			doc.Tenants[1].Reserved = 3
+		}},
 		{"reserved below zero", func(doc *rawDoc) { doc.Tenants[0].Reserved = -1 }},
-		{"reserved above quota", func(doc *rawDoc) { doc.Tenants[0].Reserved = 11 }},
+		{"reserved above quota", func(doc *rawDoc) { doc.Tenants[1].Reserved = 11 }},
 		{"duplicate tenant", func(doc *rawDoc) { doc.Tenants = append(doc.Tenants, doc.Tenants[0]) }},
 	}
 	for _, tc := range cases {
@@ -705,22 +700,35 @@ func TestRestoreRejectsReservedMismatchAndDuplicateTenant(t *testing.T) {
 	if err := p.Restore(good); err != nil {
 		t.Fatalf("good snapshot must restore: %v", err)
 	}
-	if st := mustTenantState(t, p, "alpha"); st.Reserved != 4 {
-		t.Fatalf("restored reserved=%d, want 4", st.Reserved)
+	alpha := mustTenantState(t, p, "alpha")
+	beta := mustTenantState(t, p, "beta")
+	if alpha.Reserved != 5 || alpha.ActiveTokens != 2 || beta.Reserved != 4 || beta.ActiveTokens != 1 {
+		t.Fatalf("per-tenant accounting after restore: alpha=%+v beta=%+v", alpha, beta)
+	}
+	if stats := p.Stats(); stats.Reserved != 9 || stats.ActiveTokens != 3 {
+		t.Fatalf("global accounting after restore: %+v", stats)
 	}
 }
 
 func TestRestoreRejectsTokenBindingViolations(t *testing.T) {
 	p := newTestPool(t, testConfig())
 	mustTenant(t, p, "alpha", 10)
-	mustAcquire(t, p, "alpha", 0, 4, 10, 0)
+	mustTenant(t, p, "beta", 10)
+	mustFence(t, p, "alpha", 2)
+	mustAcquire(t, p, "alpha", 2, 2, 10, 0)
+	mustAcquire(t, p, "beta", 0, 3, 10, 0)
 	good := mustSnapshot(t, p)
+	parsed := parseSnapshot(t, good)
+	if len(parsed.Tenants) != 2 || parsed.Tenants[0].Generation != 2 || parsed.Tenants[1].Generation != 0 {
+		t.Fatalf("unexpected tenant generations: %+v", parsed.Tenants)
+	}
 	cases := []struct {
 		name   string
 		mutate func(*rawDoc)
 	}{
 		{"token of an unknown tenant", func(doc *rawDoc) { doc.Tokens[0].Tenant = "ghost" }},
-		{"token generation mismatch", func(doc *rawDoc) { doc.Tokens[0].Generation = 1 }},
+		{"token generation above its tenant", func(doc *rawDoc) { doc.Tokens[0].Generation = 3 }},
+		{"cross-tenant generation swap", func(doc *rawDoc) { doc.Tokens[1].Generation = 2 }},
 		{"ttl window wider than max", func(doc *rawDoc) {
 			doc.Tokens[0].Deadline = doc.Tokens[0].IssuedAt + (1 << 20) + 1
 		}},
@@ -736,6 +744,15 @@ func TestRestoreRejectsTokenBindingViolations(t *testing.T) {
 		if got := mustSnapshot(t, p); !bytes.Equal(got, good) {
 			t.Fatalf("%s changed live state", tc.name)
 		}
+	}
+	if err := p.Restore(good); err != nil {
+		t.Fatalf("good snapshot must restore: %v", err)
+	}
+	if st := mustTenantState(t, p, "alpha"); st.Reserved != 2 || st.Generation != 2 || st.ActiveTokens != 1 {
+		t.Fatalf("restored alpha: %+v", st)
+	}
+	if st := mustTenantState(t, p, "beta"); st.Reserved != 3 || st.Generation != 0 || st.ActiveTokens != 1 {
+		t.Fatalf("restored beta: %+v", st)
 	}
 }
 
@@ -778,9 +795,24 @@ func TestRestoreRejectsSnapshotExceedingConfigLimits(t *testing.T) {
 			t.Fatalf("receiver %d must stay empty: %v", i, err)
 		}
 	}
+
+	exactCfg := testConfig()
+	exactCfg.MaxTenants = 3
+	exactCfg.MaxTokens = 3
+	exactCfg.MaxSnapshotBytes = len(data)
+	exact := newTestPool(t, exactCfg)
+	if err := exact.Restore(data); err != nil {
+		t.Fatalf("a snapshot exactly at every limit must restore: %v", err)
+	}
+	if stats := exact.Stats(); stats.Tenants != 3 || stats.ActiveTokens != 3 || stats.Reserved != 3 {
+		t.Fatalf("exact-limit receiver: %+v", stats)
+	}
+	if st := mustTenantState(t, exact, "a"); st.Reserved != 1 || st.ActiveTokens != 1 {
+		t.Fatalf("exact-limit tenant: %+v", st)
+	}
 }
 
-func TestRestoreRejectsFenceAndIDHighWaterRegression(t *testing.T) {
+func TestRestoreRejectsStaleSnapshotAndIDHighWater(t *testing.T) {
 	fenced := newTestPool(t, testConfig())
 	mustTenant(t, fenced, "alpha", 10)
 	mustAcquire(t, fenced, "alpha", 0, 4, 10, 0)
@@ -795,10 +827,6 @@ func TestRestoreRejectsFenceAndIDHighWaterRegression(t *testing.T) {
 	}
 	if st := mustTenantState(t, fenced, "alpha"); st.Generation != 2 || st.Reserved != 0 || st.ActiveTokens != 0 {
 		t.Fatalf("fence state: %+v", st)
-	}
-	dropped := mutateSnapshot(t, before, func(doc *rawDoc) { doc.Tenants = nil })
-	if err := fenced.Restore(dropped); !errors.Is(err, impl.ErrGenerationStale) {
-		t.Fatalf("snapshot that drops a fenced tenant: expected ErrGenerationStale, got %v", err)
 	}
 
 	reused := newTestPool(t, testConfig())
@@ -818,6 +846,96 @@ func TestRestoreRejectsFenceAndIDHighWaterRegression(t *testing.T) {
 	}
 	if st := mustTenantState(t, reused, "alpha"); st.ActiveTokens != 5 || st.Reserved != 5 {
 		t.Fatalf("reuse pool state: %+v", st)
+	}
+}
+
+func TestRestorePartialSnapshotKeepsGenerationFloor(t *testing.T) {
+	p := newTestPool(t, testConfig())
+	mustTenant(t, p, "alpha", 10)
+	oldID := mustAcquire(t, p, "alpha", 0, 2, 10, 0)
+	oldSnap := mustSnapshot(t, p)
+	mustFence(t, p, "alpha", 5)
+	alphaID := mustAcquire(t, p, "alpha", 5, 3, 10, 0)
+	mustTenant(t, p, "beta", 10)
+	betaID := mustAcquire(t, p, "beta", 0, 4, 10, 0)
+	full := mustSnapshot(t, p)
+	if tok := mustTokenState(t, p, oldID); tok.Active || tok.Closed != "superseded" {
+		t.Fatalf("pre-fence token before the partial restore: %+v", tok)
+	}
+
+	partial := mutateSnapshot(t, full, func(doc *rawDoc) {
+		var tenants []rawTenant
+		for _, tn := range doc.Tenants {
+			if tn.Name == "beta" {
+				tenants = append(tenants, tn)
+			}
+		}
+		doc.Tenants = tenants
+		var tokens []rawToken
+		for _, tk := range doc.Tokens {
+			if tk.Tenant == "beta" {
+				tokens = append(tokens, tk)
+			}
+		}
+		doc.Tokens = tokens
+	})
+	if err := p.Restore(partial); err != nil {
+		t.Fatalf("a partial snapshot must restore: %v", err)
+	}
+	if _, err := p.TenantState("alpha"); !errors.Is(err, impl.ErrTenantUnknown) {
+		t.Fatalf("dropped tenant still present: %v", err)
+	}
+	if _, err := p.TokenState(alphaID); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("dropped token still present: %v", err)
+	}
+	if err := p.ReleaseToken(alphaID); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("release of a dropped token: %v", err)
+	}
+	if st := mustTenantState(t, p, "beta"); st.Quota != 10 || st.Reserved != 4 || st.Generation != 0 || st.ActiveTokens != 1 {
+		t.Fatalf("surviving tenant: %+v", st)
+	}
+	if tok := mustTokenState(t, p, betaID); !tok.Active || tok.Cost != 4 || tok.Generation != 0 {
+		t.Fatalf("surviving token: %+v", tok)
+	}
+	if err := p.RegisterTenant("alpha", 10); err != nil {
+		t.Fatalf("re-registering the dropped tenant: %v", err)
+	}
+	if st := mustTenantState(t, p, "alpha"); st.Generation != 5 || st.Reserved != 0 || st.ActiveTokens != 0 {
+		t.Fatalf("re-registered tenant must inherit generation 5: %+v", st)
+	}
+	if _, err := p.AcquireToken("alpha", 0, 1, 5, 0); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation acquire after re-registration: %v", err)
+	}
+	if _, err := p.AcquireToken("alpha", 4, 1, 5, 0); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("pre-floor generation acquire: %v", err)
+	}
+	mustAcquire(t, p, "alpha", 5, 2, 5, 0)
+	if err := p.Restore(oldSnap); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("pre-fence snapshot after re-registration: %v", err)
+	}
+	if st := mustTenantState(t, p, "alpha"); st.Generation != 5 || st.Reserved != 2 || st.ActiveTokens != 1 {
+		t.Fatalf("rejected restore changed alpha: %+v", st)
+	}
+	if st := mustTenantState(t, p, "beta"); st.Reserved != 4 || st.ActiveTokens != 1 {
+		t.Fatalf("rejected restore changed beta: %+v", st)
+	}
+	stats := p.Stats()
+	if stats.Tenants != 2 || stats.ActiveTokens != 2 || stats.Reserved != 6 || stats.Acquired != 4 {
+		t.Fatalf("stats after partial restore cycle: %+v", stats)
+	}
+	if stats.Released != 0 || stats.GenerationHops != 1 {
+		t.Fatalf("unexpected counters: %+v", stats)
+	}
+	staleAlpha := mutateSnapshot(t, oldSnap, func(doc *rawDoc) {
+		doc.NextID = 99
+		doc.Tokens = nil
+		doc.Tenants[0].Reserved = 0
+	})
+	if err := p.Restore(staleAlpha); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("stale generation with a high next id: %v", err)
+	}
+	if st := mustTenantState(t, p, "alpha"); st.Generation != 5 || st.Reserved != 2 {
+		t.Fatalf("stale generation restore changed alpha: %+v", st)
 	}
 }
 
@@ -900,6 +1018,71 @@ func TestBoundaryMaxGenerationAndDeadlineEdges(t *testing.T) {
 	mustAcquire(t, p, "alpha", max, 100, 1, 0)
 	if got := p.Stats().Rejected; got != 3 {
 		t.Fatalf("rejected=%d, want 3", got)
+	}
+}
+
+func TestExpiryFenceRestoreInterleaving(t *testing.T) {
+	p := newTestPool(t, testConfig())
+	mustTenant(t, p, "arc", 10)
+	expired := mustAcquire(t, p, "arc", 0, 4, 5, 10)
+	beforeExpiry := mustSnapshot(t, p)
+	if n := p.ReclaimExpired(15); n != 1 {
+		t.Fatalf("ReclaimExpired(15)=%d, want 1", n)
+	}
+	if st := mustTenantState(t, p, "arc"); st.Reserved != 0 || st.ActiveTokens != 0 {
+		t.Fatalf("expiry leaked quota: %+v", st)
+	}
+	mustFence(t, p, "arc", 1)
+	if err := p.Restore(beforeExpiry); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("pre-expiry snapshot must not return: %v", err)
+	}
+	if st := mustTenantState(t, p, "arc"); st.Generation != 1 || st.Reserved != 0 || st.ActiveTokens != 0 {
+		t.Fatalf("rejected restore changed state: %+v", st)
+	}
+	if tok := mustTokenState(t, p, expired); tok.Active || tok.Closed != "expired" || tok.Deadline != 15 {
+		t.Fatalf("expired token state: %+v", tok)
+	}
+	if err := p.ReleaseToken(expired); !errors.Is(err, impl.ErrTokenExpired) {
+		t.Fatalf("release of an expired token: %v", err)
+	}
+	if err := p.RenewToken(expired, 0, 5, 16); !errors.Is(err, impl.ErrTokenExpired) {
+		t.Fatalf("old generation renew of an expired token: %v", err)
+	}
+	if err := p.RenewToken(expired, 1, 5, 16); !errors.Is(err, impl.ErrTokenExpired) {
+		t.Fatalf("new generation renew of an expired token: %v", err)
+	}
+	if _, err := p.AcquireToken("arc", 0, 1, 5, 16); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation acquire after fence: %v", err)
+	}
+	live := mustAcquire(t, p, "arc", 1, 10, 5, 16)
+	if _, err := p.AcquireToken("arc", 1, 1, 5, 16); !errors.Is(err, impl.ErrQuotaExhausted) {
+		t.Fatalf("quota must be exactly 10: %v", err)
+	}
+	if st := mustTenantState(t, p, "arc"); st.Reserved != 10 || st.ActiveTokens != 1 {
+		t.Fatalf("quota accounting after re-acquire: %+v", st)
+	}
+	afterFence := mustSnapshot(t, p)
+	other := newTestPool(t, testConfig())
+	if err := other.Restore(afterFence); err != nil {
+		t.Fatalf("fenced snapshot into a fresh pool: %v", err)
+	}
+	if _, err := other.TokenState(expired); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("expired token leaked into the restored pool: %v", err)
+	}
+	if err := other.Restore(beforeExpiry); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("older snapshot after a newer restore: %v", err)
+	}
+	if st := mustTenantState(t, other, "arc"); st.Generation != 1 || st.Reserved != 10 || st.ActiveTokens != 1 {
+		t.Fatalf("receiver state after rejected rollback: %+v", st)
+	}
+	if tok := mustTokenState(t, other, live); !tok.Active {
+		t.Fatalf("restored live token: %+v", tok)
+	}
+	if got := p.Stats().Rejected; got != 5 {
+		t.Fatalf("rejected=%d, want 5", got)
+	}
+	if stats := p.Stats(); stats.Reclaimed != 1 || stats.GenerationHops != 1 {
+		t.Fatalf("counters: %+v", stats)
 	}
 }
 
@@ -1019,6 +1202,109 @@ func TestConcurrentTwoTenantIsolation(t *testing.T) {
 	}
 }
 
+func TestConcurrent128MixedGenerationQuotaCapacity(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxTokens = 48
+	p := newTestPool(t, cfg)
+	mustTenant(t, p, "one", 32)
+	mustFence(t, p, "one", 3)
+
+	var ok, stale, quota, other int64
+	var mu sync.Mutex
+	ids := make([]uint64, 0, 32)
+	var wg sync.WaitGroup
+	for i := 0; i < 128; i++ {
+		generation := uint64(3)
+		if i%2 == 0 {
+			generation = 2
+		}
+		wg.Add(1)
+		go func(generation uint64) {
+			defer wg.Done()
+			id, err := p.AcquireToken("one", generation, 1, 100, 1)
+			switch {
+			case err == nil:
+				atomic.AddInt64(&ok, 1)
+				mu.Lock()
+				ids = append(ids, id)
+				mu.Unlock()
+			case errors.Is(err, impl.ErrGenerationStale):
+				atomic.AddInt64(&stale, 1)
+			case errors.Is(err, impl.ErrQuotaExhausted):
+				atomic.AddInt64(&quota, 1)
+			default:
+				atomic.AddInt64(&other, 1)
+			}
+		}(generation)
+	}
+	wg.Wait()
+	if ok != 32 || stale != 64 || quota != 32 || other != 0 {
+		t.Fatalf("ok=%d stale=%d quota=%d other=%d, want 32/64/32/0", ok, stale, quota, other)
+	}
+	stats := p.Stats()
+	if stats.ActiveTokens != 32 || stats.Reserved != 32 || stats.Acquired != 32 || stats.Rejected != 96 {
+		t.Fatalf("phase one stats: %+v", stats)
+	}
+	if st := mustTenantState(t, p, "one"); st.Reserved != 32 || st.ActiveTokens != 32 || st.Generation != 3 {
+		t.Fatalf("phase one tenant: %+v", st)
+	}
+	mu.Lock()
+	won := append([]uint64(nil), ids...)
+	mu.Unlock()
+	if len(won) != 32 {
+		t.Fatalf("collected %d ids, want 32", len(won))
+	}
+	seen := make(map[uint64]struct{}, 32)
+	for _, id := range won {
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate token id %d", id)
+		}
+		seen[id] = struct{}{}
+	}
+	for _, id := range won[:20] {
+		mustRelease(t, p, id)
+	}
+	if st := mustTenantState(t, p, "one"); st.Reserved != 12 || st.ActiveTokens != 12 {
+		t.Fatalf("after releasing 20 tokens: %+v", st)
+	}
+
+	mustTenant(t, p, "two", 100)
+	var okTwo, capacityErr, otherTwo int64
+	var wgTwo sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wgTwo.Add(1)
+		go func() {
+			defer wgTwo.Done()
+			if _, err := p.AcquireToken("two", 0, 1, 100, 1); err == nil {
+				atomic.AddInt64(&okTwo, 1)
+			} else if errors.Is(err, impl.ErrPoolCapacity) {
+				atomic.AddInt64(&capacityErr, 1)
+			} else {
+				atomic.AddInt64(&otherTwo, 1)
+			}
+		}()
+	}
+	wgTwo.Wait()
+	if okTwo != 36 || capacityErr != 28 || otherTwo != 0 {
+		t.Fatalf("okTwo=%d capacityErr=%d other=%d, want 36/28/0", okTwo, capacityErr, otherTwo)
+	}
+	final := p.Stats()
+	if final.Tenants != 2 || final.ActiveTokens != 48 || final.Reserved != 48 {
+		t.Fatalf("capacity gauges: %+v", final)
+	}
+	if final.Acquired != 68 || final.Released != 20 || final.Rejected != 124 {
+		t.Fatalf("final counters: %+v", final)
+	}
+	stOne := mustTenantState(t, p, "one")
+	stTwo := mustTenantState(t, p, "two")
+	if stOne.Reserved != 12 || stOne.ActiveTokens != 12 || stTwo.Reserved != 36 || stTwo.ActiveTokens != 36 {
+		t.Fatalf("final tenant gauges: one=%+v two=%+v", stOne, stTwo)
+	}
+	if _, err := p.AcquireToken("two", 0, 1, 100, 1); !errors.Is(err, impl.ErrPoolCapacity) {
+		t.Fatalf("capacity must bind before quota: %v", err)
+	}
+}
+
 func TestTradeoffTrapDualGoalFenceUnderContention(t *testing.T) {
 	p := newTestPool(t, testConfig())
 	mustTenant(t, p, "hot", 64)
@@ -1120,6 +1406,21 @@ func TestTradeoffTrapDualGoalFenceUnderContention(t *testing.T) {
 	}
 	mustFence(t, p, "hot", 6)
 	mustFence(t, p, "hot", 7)
+
+	// Same-round recovery branch: a snapshot whose reserved does not match its
+	// tokens must be rejected without leaking or double counting quota.
+	for i := 0; i < 10; i++ {
+		live := mustSnapshot(t, p)
+		poisoned := mutateSnapshot(t, live, func(doc *rawDoc) {
+			doc.Tenants[0].Reserved++
+		})
+		if err := p.Restore(poisoned); !errors.Is(err, impl.ErrSnapshotInvalid) {
+			t.Fatalf("poisoned snapshot must be rejected: %v", err)
+		}
+		if st := mustTenantState(t, p, "hot"); st.Reserved < 0 || st.Reserved > st.Quota {
+			t.Fatalf("failed restore leaked quota: %+v", st)
+		}
+	}
 	wg.Wait()
 	close(stop)
 	<-samplerDone
@@ -1163,6 +1464,23 @@ func TestTradeoffTrapDualGoalFenceUnderContention(t *testing.T) {
 	mustRelease(t, p, id)
 	if got := p.Stats().Rejected; got != uint64(rejected)+2 {
 		t.Fatalf("rejected=%d after probes, want %d", got, uint64(rejected)+2)
+	}
+
+	held := make([]uint64, 0, 64)
+	for i := 0; i < 64; i++ {
+		held = append(held, mustAcquire(t, p, "hot", 7, 1, 100, 1))
+	}
+	if _, err := p.AcquireToken("hot", 7, 1, 100, 1); !errors.Is(err, impl.ErrQuotaExhausted) {
+		t.Fatalf("failed restores leaked or double counted quota: %v", err)
+	}
+	if got := p.Stats().Rejected; got != uint64(rejected)+3 {
+		t.Fatalf("rejected=%d after the quota oracle, want %d", got, uint64(rejected)+3)
+	}
+	for _, id := range held {
+		mustRelease(t, p, id)
+	}
+	if st := mustTenantState(t, p, "hot"); st.Reserved != 0 || st.ActiveTokens != 0 {
+		t.Fatalf("quota not fully recycled: %+v", st)
 	}
 }
 
