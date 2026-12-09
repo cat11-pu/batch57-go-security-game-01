@@ -259,7 +259,8 @@ func TestExtendRejectsBadTTLAndOverflow(t *testing.T) {
 			t.Fatalf("case %d: expected ErrBadTicketRequest, got %v", i, err)
 		}
 	}
-	if err := b.Extend(id, 0, 2, ^uint64(0)-1); !errors.Is(err, impl.ErrBadTicketRequest) {
+	late := mustIssue(t, b, "q", 0, 1, 10, ^uint64(0)-10)
+	if err := b.Extend(late, 0, 2, ^uint64(0)-1); !errors.Is(err, impl.ErrBadTicketRequest) {
 		t.Fatalf("overflow: got %v", err)
 	}
 	tv, _ := b.TicketView(id)
