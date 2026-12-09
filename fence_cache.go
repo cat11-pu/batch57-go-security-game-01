@@ -113,8 +113,10 @@ func (c *FenceCache) Snapshot() ([]byte, error) {
 	return nil, errNotImplemented
 }
 
-// Restore validates the whole snapshot against this cache's limits and swaps
-// the state only when every cross-check passes.
+// Restore validates the whole snapshot against this cache's limits, then
+// applies it without ever lowering a live fence. Snapshot copies that are older
+// than the live fence are dropped, so an invalidated or evicted version cannot
+// come back through a rollback.
 func (c *FenceCache) Restore(data []byte) error {
 	return errNotImplemented
 }

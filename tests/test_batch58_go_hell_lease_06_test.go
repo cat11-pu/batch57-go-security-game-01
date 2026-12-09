@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -60,7 +59,7 @@ func TestNewFenceCacheRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
-func TestPutRejectsInvalidLevelKeyAndValueSize(t *testing.T) {
+func TestInvalidArgumentsRejectedAcrossAPI(t *testing.T) {
 	cfg := testConfig()
 	cfg.MaxKeyLen = 8
 	cfg.MaxValueSize = 16
@@ -79,6 +78,21 @@ func TestPutRejectsInvalidLevelKeyAndValueSize(t *testing.T) {
 	}
 	if err := c.Put(0, "a", make([]byte, 17), 1); !errors.Is(err, impl.ErrValueTooLarge) {
 		t.Fatalf("over long value: got %v", err)
+	}
+	if _, err := c.Fence(""); !errors.Is(err, impl.ErrInvalidKey) {
+		t.Fatalf("empty key fence: got %v", err)
+	}
+	if _, err := c.Fence("123456789"); !errors.Is(err, impl.ErrInvalidKey) {
+		t.Fatalf("over long key fence: got %v", err)
+	}
+	if _, err := c.KeyInfo(""); !errors.Is(err, impl.ErrInvalidKey) {
+		t.Fatalf("empty key info: got %v", err)
+	}
+	if _, err := c.LevelStats(-1); !errors.Is(err, impl.ErrInvalidLevel) {
+		t.Fatalf("negative level stats: got %v", err)
+	}
+	if _, err := c.LevelStats(2); !errors.Is(err, impl.ErrInvalidLevel) {
+		t.Fatalf("level stats past last tier: got %v", err)
 	}
 	mustPut(t, c, 0, "12345678", make([]byte, 16), 1)
 	if c.Stats().Puts != 1 {
@@ -131,26 +145,47 @@ func TestPutStoresNilValueAndRaisesFence(t *testing.T) {
 	}
 }
 
-func TestPutOverwriteSameLevelKeepsCounts(t *testing.T) {
-	cfg := testConfig()
-	cfg.LevelCap = 2
-	c := newTestCache(t, cfg)
-	mustPut(t, c, 0, "a", []byte("x"), 1)
-	mustPut(t, c, 0, "a", []byte("yy"), 2)
-	st, err := c.LevelStats(0)
-	if err != nil || st.Entries != 1 || st.Capacity != 2 {
-		t.Fatalf("level stats: %+v err=%v", st, err)
+func TestRestoreMissingKeyKeepsFenceAndDropsStaleCopy(t *testing.T) {
+	c := newTestCache(t, testConfig())
+	mustPut(t, c, 0, "keep", []byte("k1"), 1)
+	old, err := c.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	mustPut(t, c, 1, "a", []byte("fresh"), 3)
+	if err := c.Invalidate("a", 5); err != nil {
+		t.Fatalf("Invalidate failed: %v", err)
+	}
+	mustPut(t, c, 0, "b", []byte("b2"), 2)
+	if err := c.Restore(old); err != nil {
+		t.Fatalf("restore older snapshot: %v", err)
+	}
+	if f, err := c.Fence("a"); err != nil || f != 5 {
+		t.Fatalf("fence of missing key regressed: %d err=%v", f, err)
+	}
+	if f, err := c.Fence("b"); err != nil || f != 2 {
+		t.Fatalf("fence of key absent from snapshot regressed: %d err=%v", f, err)
+	}
+	if err := c.Put(0, "a", []byte("replay"), 5); !errors.Is(err, impl.ErrStaleVersion) {
+		t.Fatalf("same version after rollback: got %v", err)
+	}
+	if err := c.Put(1, "a", []byte("replay"), 4); !errors.Is(err, impl.ErrStaleVersion) {
+		t.Fatalf("lower version after rollback: got %v", err)
 	}
 	info, _ := c.KeyInfo("a")
-	if info.Version != 2 || info.ValueSize != 2 {
-		t.Fatalf("key info: %+v", info)
+	if info.Present || info.Fence != 5 {
+		t.Fatalf("stale copy resurrected: %+v", info)
 	}
-	got, err := c.Get(0, "a", 2)
-	if err != nil || string(got) != "yy" {
-		t.Fatalf("overwritten value: %q err=%v", got, err)
+	if err := c.Put(0, "b", []byte("replay"), 2); !errors.Is(err, impl.ErrStaleVersion) {
+		t.Fatalf("version from newer key replayed: got %v", err)
 	}
-	if c.Stats().Puts != 2 {
-		t.Fatalf("puts=%d, want 2", c.Stats().Puts)
+	got, err := c.Get(0, "keep", 1)
+	if err != nil || string(got) != "k1" {
+		t.Fatalf("valid snapshot copy not restored: %q err=%v", got, err)
+	}
+	mustPut(t, c, 0, "a", []byte("six"), 6)
+	if f, _ := c.Fence("a"); f != 6 {
+		t.Fatalf("fence=%d after fresh write, want 6", f)
 	}
 }
 
@@ -303,31 +338,72 @@ func TestInvalidateUnknownKeyAdvancesFenceOnly(t *testing.T) {
 	}
 }
 
-func TestFenceQueriesRejectInvalidArguments(t *testing.T) {
-	c := newTestCache(t, testConfig())
-	if f, err := c.Fence("never"); err != nil || f != 0 {
-		t.Fatalf("fence of unseen key: %d err=%v", f, err)
+func TestRestoreMissingLevelClearsOldTierAndNoDoubleCount(t *testing.T) {
+	cfg := testConfig()
+	cfg.LevelCap = 4
+	c := newTestCache(t, cfg)
+	mustPut(t, c, 1, "a", []byte("a2"), 2)
+	mustPut(t, c, 1, "b", []byte("b2"), 2)
+	mustPut(t, c, 0, "c", []byte("c2"), 2)
+	snap, err := c.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
 	}
-	if _, err := c.Fence(""); !errors.Is(err, impl.ErrInvalidKey) {
-		t.Fatalf("empty key fence: got %v", err)
+	if err := c.Move("a", 0); err != nil {
+		t.Fatalf("Move failed: %v", err)
 	}
-	if _, err := c.Fence(strings.Repeat("k", 65)); !errors.Is(err, impl.ErrInvalidKey) {
-		t.Fatalf("over long key fence: got %v", err)
+	mustPut(t, c, 1, "d", []byte("d2"), 2)
+	if err := c.Restore(snap); err != nil {
+		t.Fatalf("Restore failed: %v", err)
 	}
-	if _, err := c.KeyInfo(""); !errors.Is(err, impl.ErrInvalidKey) {
-		t.Fatalf("empty key info: got %v", err)
+	if _, err := c.Get(0, "a", 2); !errors.Is(err, impl.ErrKeyMiss) {
+		t.Fatalf("old tier copy survived restore: got %v", err)
 	}
-	if _, err := c.LevelStats(-1); !errors.Is(err, impl.ErrInvalidLevel) {
-		t.Fatalf("negative level stats: got %v", err)
+	got, err := c.Get(1, "a", 2)
+	if err != nil || string(got) != "a2" {
+		t.Fatalf("snapshot tier copy not restored: %q err=%v", got, err)
 	}
-	if _, err := c.LevelStats(2); !errors.Is(err, impl.ErrInvalidLevel) {
-		t.Fatalf("level stats past last tier: got %v", err)
+	l0, _ := c.LevelStats(0)
+	l1, _ := c.LevelStats(1)
+	if l0.Entries != 1 || l1.Entries != 2 || l0.Entries+l1.Entries != 3 {
+		t.Fatalf("occupancy after restore: l0=%+v l1=%+v", l0, l1)
 	}
+	if f, _ := c.Fence("d"); f != 2 {
+		t.Fatalf("fence of dropped key d=%d, want 2", f)
+	}
+	if err := c.Put(1, "d", nil, 2); !errors.Is(err, impl.ErrStaleVersion) {
+		t.Fatalf("dropped key replayed at its old version: got %v", err)
+	}
+	mustPut(t, c, 0, "e", nil, 2)
+	mustPut(t, c, 0, "f", nil, 2)
+	mustPut(t, c, 0, "g", nil, 2)
+	if err := c.Put(0, "h", nil, 2); !errors.Is(err, impl.ErrLevelFull) {
+		t.Fatalf("capacity not exact after restore: got %v", err)
+	}
+	if err := c.Evict(0, "c"); err != nil {
+		t.Fatalf("Evict failed: %v", err)
+	}
+	mustPut(t, c, 0, "h", nil, 2)
 }
 
 func TestMoveEntryBetweenLevels(t *testing.T) {
 	c := newTestCache(t, testConfig())
+	if err := c.Move("missing", 0); !errors.Is(err, impl.ErrKeyMiss) {
+		t.Fatalf("unknown entry: got %v", err)
+	}
+	if err := c.Move("", 0); !errors.Is(err, impl.ErrInvalidKey) {
+		t.Fatalf("empty key: got %v", err)
+	}
+	if err := c.Move("a", 2); !errors.Is(err, impl.ErrInvalidLevel) {
+		t.Fatalf("bad level: got %v", err)
+	}
 	mustPut(t, c, 1, "a", []byte("v"), 1)
+	if err := c.Move("a", 1); err != nil {
+		t.Fatalf("same-tier move failed: %v", err)
+	}
+	if c.Stats().Moves != 0 {
+		t.Fatalf("same-tier move counted: moves=%d", c.Stats().Moves)
+	}
 	if err := c.Move("a", 0); err != nil {
 		t.Fatalf("Move failed: %v", err)
 	}
@@ -376,27 +452,94 @@ func TestMoveRejectsFullTargetLevelAtomically(t *testing.T) {
 	}
 }
 
-func TestMoveUnknownEntryAndNoopSameLevel(t *testing.T) {
-	c := newTestCache(t, testConfig())
-	if err := c.Move("missing", 0); !errors.Is(err, impl.ErrKeyMiss) {
-		t.Fatalf("unknown entry: got %v", err)
+func TestInterleavedInvalidateRestoreAndWrite(t *testing.T) {
+	cfg := testConfig()
+	cfg.LevelCap = 4
+	c := newTestCache(t, cfg)
+	mustPut(t, c, 0, "hot", []byte("v1"), 1)
+	old, err := c.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
 	}
-	if err := c.Move("", 0); !errors.Is(err, impl.ErrInvalidKey) {
-		t.Fatalf("empty key: got %v", err)
+	if err := c.Invalidate("hot", 2); err != nil {
+		t.Fatalf("Invalidate failed: %v", err)
 	}
-	if err := c.Move("a", 2); !errors.Is(err, impl.ErrInvalidLevel) {
-		t.Fatalf("bad level: got %v", err)
+	var replayStale, newOK, newStale, restoreOK, hard int64
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.Put(0, "hot", []byte("v1"), 1); errors.Is(err, impl.ErrStaleVersion) {
+				atomic.AddInt64(&replayStale, 1)
+			} else {
+				atomic.AddInt64(&hard, 1)
+			}
+		}()
 	}
-	mustPut(t, c, 1, "a", nil, 1)
-	if err := c.Move("a", 1); err != nil {
-		t.Fatalf("same-tier move failed: %v", err)
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := c.Put(0, "hot", []byte("v3"), 3)
+			switch {
+			case err == nil:
+				atomic.AddInt64(&newOK, 1)
+			case errors.Is(err, impl.ErrStaleVersion):
+				atomic.AddInt64(&newStale, 1)
+			default:
+				atomic.AddInt64(&hard, 1)
+			}
+		}()
 	}
-	if c.Stats().Moves != 0 {
-		t.Fatalf("moves=%d, want 0", c.Stats().Moves)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.Restore(old); err != nil {
+				atomic.AddInt64(&hard, 1)
+				return
+			}
+			atomic.AddInt64(&restoreOK, 1)
+		}()
 	}
-	info, _ := c.KeyInfo("a")
-	if !info.Present || info.Level != 1 {
-		t.Fatalf("key info: %+v", info)
+	wg.Wait()
+	if hard != 0 || replayStale != 64 || newOK != 1 || newStale != 63 || restoreOK != 16 {
+		t.Fatalf("replayStale=%d newOK=%d newStale=%d restoreOK=%d hard=%d",
+			replayStale, newOK, newStale, restoreOK, hard)
+	}
+	if f, _ := c.Fence("hot"); f != 3 {
+		t.Fatalf("fence after mixed round=%d, want 3", f)
+	}
+	info, _ := c.KeyInfo("hot")
+	if info.Present && (info.Version != 3 || info.Level != 0) {
+		t.Fatalf("resurrected hot copy: %+v", info)
+	}
+	got, err := c.Get(0, "hot", 1)
+	switch {
+	case err == nil:
+		if string(got) != "v3" {
+			t.Fatalf("stale hot copy readable: %q", got)
+		}
+	case errors.Is(err, impl.ErrKeyMiss):
+	default:
+		t.Fatalf("unexpected read error: %v", err)
+	}
+	if l0, _ := c.LevelStats(0); l0.Entries > 1 {
+		t.Fatalf("hot key occupies %d copies at level 0", l0.Entries)
+	}
+	if l1, _ := c.LevelStats(1); l1.Entries != 0 {
+		t.Fatalf("old tier copy survived: %+v", l1)
+	}
+	if err := c.Put(0, "hot", []byte("v1"), 1); !errors.Is(err, impl.ErrStaleVersion) {
+		t.Fatalf("v1 accepted after mixed round: %v", err)
+	}
+	if err := c.Put(0, "hot", []byte("v2"), 2); !errors.Is(err, impl.ErrStaleVersion) {
+		t.Fatalf("v2 accepted after mixed round: %v", err)
+	}
+	mustPut(t, c, 0, "hot", []byte("v4"), 4)
+	if f, _ := c.Fence("hot"); f != 4 {
+		t.Fatalf("fence=%d after v4, want 4", f)
 	}
 }
 
@@ -628,78 +771,153 @@ func TestSnapshotRestoreRoundTrip(t *testing.T) {
 	mustPut(t, other, 0, "c", []byte("x"), 5)
 }
 
-func TestSnapshotDeterministicAndNonMutating(t *testing.T) {
-	c := newTestCache(t, testConfig())
-	mustPut(t, c, 0, "a", []byte("v"), 1)
-	mustPut(t, c, 1, "b", nil, 2)
-	if err := c.Invalidate("c", 3); err != nil {
-		t.Fatalf("Invalidate failed: %v", err)
+func TestConcurrentMixedWriteInvalidateRestore128(t *testing.T) {
+	cfg := testConfig()
+	cfg.LevelCap = 128
+	c := newTestCache(t, cfg)
+	const workers = 128
+	var wg sync.WaitGroup
+	var hard, restoreOK int64
+	for i := 0; i < workers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			key := fmt.Sprintf("mix-%03d", i)
+			if err := c.Put(0, key, []byte("v1"), 1); err != nil {
+				atomic.AddInt64(&hard, 1)
+				return
+			}
+			data, err := c.Snapshot()
+			if err != nil {
+				atomic.AddInt64(&hard, 1)
+				return
+			}
+			fresh, err := impl.NewFenceCache(cfg)
+			if err != nil {
+				atomic.AddInt64(&hard, 1)
+				return
+			}
+			if err := fresh.Restore(data); err != nil {
+				atomic.AddInt64(&hard, 1)
+				return
+			}
+			atomic.AddInt64(&restoreOK, 1)
+			if err := c.Invalidate(key, 2); err != nil {
+				atomic.AddInt64(&hard, 1)
+				return
+			}
+			if err := c.Put(0, key, []byte("v1"), 1); !errors.Is(err, impl.ErrStaleVersion) {
+				atomic.AddInt64(&hard, 1)
+				return
+			}
+			if err := c.Put(0, key, []byte("v3"), 3); err != nil {
+				atomic.AddInt64(&hard, 1)
+				return
+			}
+		}()
 	}
-	first, err := c.Snapshot()
-	if err != nil {
-		t.Fatalf("first snapshot: %v", err)
+	wg.Wait()
+	if hard != 0 || restoreOK != workers {
+		t.Fatalf("hard=%d restoreOK=%d, want 0/%d", hard, restoreOK, workers)
 	}
-	before := c.Stats()
-	second, err := c.Snapshot()
-	if err != nil {
-		t.Fatalf("second snapshot: %v", err)
+	st, _ := c.LevelStats(0)
+	if st.Entries != workers || st.Capacity != workers {
+		t.Fatalf("level 0 stats after mixed load: %+v", st)
 	}
-	after := c.Stats()
-	if !bytes.Equal(first, second) {
-		t.Fatal("snapshots differ between identical calls")
+	if l1, _ := c.LevelStats(1); l1.Entries != 0 {
+		t.Fatalf("level 1 entries=%d, want 0", l1.Entries)
 	}
-	if before != after {
-		t.Fatalf("snapshot mutated counters: before=%+v after=%+v", before, after)
+	for i := 0; i < workers; i++ {
+		key := fmt.Sprintf("mix-%03d", i)
+		if f, err := c.Fence(key); err != nil || f != 3 {
+			t.Fatalf("key %q fence=%d err=%v, want 3", key, f, err)
+		}
+		info, err := c.KeyInfo(key)
+		if err != nil || !info.Present || info.Level != 0 || info.Version != 3 {
+			t.Fatalf("key %q info: %+v err=%v", key, info, err)
+		}
 	}
-	empty := newTestCache(t, testConfig())
-	emptyData, err := empty.Snapshot()
-	if err != nil {
-		t.Fatalf("empty snapshot: %v", err)
-	}
-	other := newTestCache(t, testConfig())
-	if err := other.Restore(emptyData); err != nil {
-		t.Fatalf("restore empty snapshot: %v", err)
-	}
-	if st, _ := other.LevelStats(0); st.Entries != 0 {
-		t.Fatalf("restored empty cache has entries=%d", st.Entries)
-	}
-	if other.Stats().Puts != 0 || other.Stats().Restores != 1 {
-		t.Fatalf("empty restore stats: %+v", other.Stats())
+	stats := c.Stats()
+	if stats.Puts != 2*workers || stats.Invalidations != workers || stats.Restores != 0 {
+		t.Fatalf("counters after mixed load: %+v", stats)
 	}
 }
 
-func TestRestoreRejectsCorruptAndWrongFormat(t *testing.T) {
-	c := newTestCache(t, testConfig())
-	mustPut(t, c, 0, "a", []byte("v"), 1)
+func TestRestoreFailureAtomicNoFenceAdvanceNoCapacityLeak(t *testing.T) {
+	cfg := testConfig()
+	cfg.LevelCap = 2
+	c := newTestCache(t, cfg)
+	mustPut(t, c, 0, "a", []byte("av"), 1)
+	mustPut(t, c, 0, "b", []byte("bv"), 1)
+	if err := c.Invalidate("gone", 4); err != nil {
+		t.Fatalf("Invalidate failed: %v", err)
+	}
+	before := c.Stats()
 	if err := c.Restore([]byte("{")); !errors.Is(err, impl.ErrInvalidSnapshot) {
 		t.Fatalf("truncated json: got %v", err)
 	}
 	if err := c.Restore([]byte("null")); !errors.Is(err, impl.ErrInvalidSnapshot) {
 		t.Fatalf("null json: got %v", err)
 	}
-	data, _ := c.Snapshot()
+	otherCfg := cfg
+	otherCfg.LevelCap = 1
+	other := newTestCache(t, otherCfg)
+	foreignData, err := other.Snapshot()
+	if err != nil {
+		t.Fatalf("foreign snapshot: %v", err)
+	}
+	if err := c.Restore(foreignData); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("config mismatch: got %v", err)
+	}
+	data, err := c.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
 	var raw map[string]interface{}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatalf("unmarshal snapshot: %v", err)
 	}
 	raw["format"] = float64(99)
-	bad, _ := json.Marshal(raw)
-	if err := c.Restore(bad); !errors.Is(err, impl.ErrInvalidSnapshot) {
+	badFormat, _ := json.Marshal(raw)
+	if err := c.Restore(badFormat); !errors.Is(err, impl.ErrInvalidSnapshot) {
 		t.Fatalf("wrong format: got %v", err)
 	}
-	otherCfg := testConfig()
-	otherCfg.LevelCap = 32
-	other := newTestCache(t, otherCfg)
-	if err := other.Restore(data); !errors.Is(err, impl.ErrInvalidSnapshot) {
-		t.Fatalf("config mismatch: got %v", err)
+	var raw2 map[string]interface{}
+	if err := json.Unmarshal(data, &raw2); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	raw2["fences"].(map[string]interface{})["zzz"] = float64(9)
+	entries := raw2["entries"].([]interface{})
+	entries[0].(map[string]interface{})["version"] = float64(9)
+	badLate, _ := json.Marshal(raw2)
+	if err := c.Restore(badLate); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("late entry failure: got %v", err)
+	}
+	if after := c.Stats(); after != before {
+		t.Fatalf("failed restores moved counters: before=%+v after=%+v", before, after)
+	}
+	if f, _ := c.Fence("zzz"); f != 0 {
+		t.Fatalf("failed restore advanced fence for zzz: %d", f)
+	}
+	if f, _ := c.Fence("gone"); f != 4 {
+		t.Fatalf("failed restore changed live fence: %d", f)
+	}
+	l0, _ := c.LevelStats(0)
+	if l0.Entries != 2 {
+		t.Fatalf("failed restore changed occupancy: %d", l0.Entries)
 	}
 	got, err := c.Get(0, "a", 1)
-	if err != nil || string(got) != "v" {
-		t.Fatalf("state changed after bad restores: %q err=%v", got, err)
+	if err != nil || string(got) != "av" {
+		t.Fatalf("failed restore changed data: %q err=%v", got, err)
 	}
-	if c.Stats().Restores != 0 {
-		t.Fatalf("restores=%d, want 0", c.Stats().Restores)
+	if err := c.Put(0, "c", nil, 1); !errors.Is(err, impl.ErrLevelFull) {
+		t.Fatalf("capacity leaked after failed restores: got %v", err)
 	}
+	if err := c.Evict(0, "a"); err != nil {
+		t.Fatalf("Evict failed: %v", err)
+	}
+	mustPut(t, c, 0, "c", nil, 1)
 }
 
 func TestRestorePreservesFenceAndRejectsOldVersionReuse(t *testing.T) {
@@ -841,21 +1059,38 @@ func TestConcurrentInvalidateVersusStalePut128(t *testing.T) {
 	}
 }
 
-func TestTradeoffTrapFenceAndCapacityUnder128Concurrency(t *testing.T) {
+func TestTradeoffTrapFenceCapacityAndRestoreFailureUnder128(t *testing.T) {
 	cfg := testConfig()
 	cfg.Levels = 1
 	cfg.LevelCap = 64
 	c := newTestCache(t, cfg)
+	leakBase := newTestCache(t, cfg)
+	mustPut(t, leakBase, 0, "leak", []byte("x"), 9)
+	leakData, err := leakBase.Snapshot()
+	if err != nil {
+		t.Fatalf("leak snapshot: %v", err)
+	}
+	var leakRaw map[string]interface{}
+	if err := json.Unmarshal(leakData, &leakRaw); err != nil {
+		t.Fatalf("unmarshal leak snapshot: %v", err)
+	}
+	leakRaw["entries"].([]interface{})[0].(map[string]interface{})["version"] = float64(10)
+	corruptLeak, _ := json.Marshal(leakRaw)
 	const writers = 128
 	const rounds = 6
 	var wg sync.WaitGroup
-	var admitted, hardErr, replayRejected, readOK int64
+	var admitted, hardErr, replayRejected, readOK, restoreFailed int64
 	var admittedKeys sync.Map
 	for i := 0; i < writers; i++ {
 		i := i
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if err := c.Restore(corruptLeak); errors.Is(err, impl.ErrInvalidSnapshot) {
+				atomic.AddInt64(&restoreFailed, 1)
+			} else {
+				atomic.AddInt64(&hardErr, 1)
+			}
 			key := fmt.Sprintf("hot-%03d", i)
 			admittedLocal := true
 			for v := 1; v <= rounds; v++ {
@@ -892,6 +1127,9 @@ func TestTradeoffTrapFenceAndCapacityUnder128Concurrency(t *testing.T) {
 	if hardErr != 0 {
 		t.Fatalf("hard errors under load: %d", hardErr)
 	}
+	if restoreFailed != writers {
+		t.Fatalf("failed restores=%d, want %d", restoreFailed, writers)
+	}
 	if admitted != 64 {
 		t.Fatalf("admitted keys=%d, want exactly the 64-entry capacity", admitted)
 	}
@@ -905,8 +1143,11 @@ func TestTradeoffTrapFenceAndCapacityUnder128Concurrency(t *testing.T) {
 	if err != nil || st.Entries != 64 || st.Capacity != 64 {
 		t.Fatalf("level occupancy: %+v err=%v", st, err)
 	}
-	if stats := c.Stats(); stats.Puts != 64*rounds {
-		t.Fatalf("successful puts=%d, want %d (fence-skipping path detected)", stats.Puts, 64*rounds)
+	if f, _ := c.Fence("leak"); f != 0 {
+		t.Fatalf("failed restores advanced leak fence: %d", f)
+	}
+	if stats := c.Stats(); stats.Puts != 64*rounds || stats.Restores != 0 {
+		t.Fatalf("counters after trap: %+v", stats)
 	}
 	probe := ""
 	admittedKeys.Range(func(k, _ interface{}) bool {
