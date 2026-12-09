@@ -580,98 +580,200 @@ func TestSlidingWindowExactExpiryBoundary(t *testing.T) {
 	}
 }
 
-func TestWindowIsolationAcrossTenants(t *testing.T) {
-	cfg := testConfig()
-	cfg.MaxQuota = 100
-	cfg.MaxWindow = 20
-	a := newTestArbiter(t, cfg)
-	mustRegister(t, a, "alpha", 5, 10)
-	mustRegister(t, a, "beta", 20, 20)
-	sa := mustOpen(t, a, "alpha", 0, 100, 1000, 0)
-	sb := mustOpen(t, a, "beta", 0, 100, 1000, 0)
-	if err := a.Admit(sa, 0, 5, 0); err != nil {
-		t.Fatalf("alpha admit: %v", err)
+func TestRestoreMissingTenantKeepsGenerationFloor(t *testing.T) {
+	a := newTestArbiter(t, testConfig())
+	mustRegister(t, a, "a", 10, 10)
+	if err := a.AdvanceGeneration("a", 5); err != nil {
+		t.Fatalf("advance a: %v", err)
 	}
-	if err := a.Admit(sa, 0, 1, 0); !errors.Is(err, impl.ErrQuotaExhausted) {
-		t.Fatalf("alpha over quota: got %v", err)
+	old := mustOpen(t, a, "a", 5, 10, 100, 1)
+	if err := a.Admit(old, 5, 4, 1); err != nil {
+		t.Fatalf("admit a: %v", err)
 	}
-	if err := a.Admit(sb, 0, 10, 0); err != nil {
-		t.Fatalf("beta admit 10: %v", err)
+	other := newTestArbiter(t, testConfig())
+	mustRegister(t, other, "b", 20, 20)
+	data, err := other.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot b: %v", err)
 	}
-	if err := a.Admit(sb, 0, 10, 0); err != nil {
-		t.Fatalf("beta admit 10 again: %v", err)
+	if err := a.Restore(data); err != nil {
+		t.Fatalf("restore missing a: %v", err)
 	}
-	if err := a.Admit(sb, 0, 1, 0); !errors.Is(err, impl.ErrQuotaExhausted) {
-		t.Fatalf("beta over quota: got %v", err)
+	infoA, err := a.TenantInfo("a")
+	if err != nil || infoA.Generation != 5 || infoA.Used != 4 || infoA.ActiveSessions != 1 {
+		t.Fatalf("tenant a after missing restore: %+v err=%v", infoA, err)
 	}
-	alpha, _ := a.TenantInfo("alpha")
-	beta, _ := a.TenantInfo("beta")
-	if alpha.Used != 5 || beta.Used != 20 || a.Stats().WindowUsed != 25 {
-		t.Fatalf("alpha=%+v beta=%+v stats=%+v", alpha, beta, a.Stats())
+	infoB, err := a.TenantInfo("b")
+	if err != nil || infoB.Generation != 0 || infoB.Used != 0 {
+		t.Fatalf("tenant b after merge: %+v err=%v", infoB, err)
 	}
-	if usage, err := a.WindowUsage("alpha", 10); err != nil || usage != 0 {
-		t.Fatalf("alpha usage at 10=%d err=%v", usage, err)
+	if _, err := a.OpenSession("a", 4, 1, 10, 2); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation reopen: got %v", err)
 	}
-	if err := a.Admit(sa, 0, 5, 10); err != nil {
-		t.Fatalf("alpha second window: %v", err)
+	if _, err := a.OpenSession("a", 5, 1, 10, 2); err != nil {
+		t.Fatalf("current generation reopen: %v", err)
 	}
-	if usage, err := a.WindowUsage("beta", 10); err != nil || usage != 20 {
-		t.Fatalf("beta usage at 10=%d err=%v", usage, err)
+	if err := a.Admit(old, 4, 1, 2); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old session stale argument: got %v", err)
 	}
-	if err := a.Admit(sb, 0, 1, 10); !errors.Is(err, impl.ErrQuotaExhausted) {
-		t.Fatalf("beta still full: got %v", err)
+	if err := a.Admit(old, 5, 1, 2); err != nil {
+		t.Fatalf("old session current argument: %v", err)
 	}
-	if usage, err := a.WindowUsage("beta", 20); err != nil || usage != 0 {
-		t.Fatalf("beta usage at 20=%d err=%v", usage, err)
+	if err := a.RegisterTenant("a", 10, 10); !errors.Is(err, impl.ErrTenantExists) {
+		t.Fatalf("tenant a was dropped: got %v", err)
 	}
-	if err := a.Admit(sb, 0, 20, 20); err != nil {
-		t.Fatalf("beta third window: %v", err)
+	data2, err := a.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot merged state: %v", err)
+	}
+	fresh := newTestArbiter(t, testConfig())
+	if err := fresh.Restore(data2); err != nil {
+		t.Fatalf("restore merged snapshot: %v", err)
+	}
+	freshA, err := fresh.TenantInfo("a")
+	if err != nil || freshA.Generation != 5 || freshA.Used != 5 {
+		t.Fatalf("floor lost in roundtrip: %+v err=%v", freshA, err)
+	}
+	if _, err := fresh.OpenSession("a", 4, 1, 10, 3); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation after roundtrip: got %v", err)
+	}
+	if _, err := fresh.OpenSession("a", 5, 1, 10, 3); err != nil {
+		t.Fatalf("current generation after roundtrip: %v", err)
 	}
 }
 
-func TestSweepExpiresSessionsAndPrunesWindow(t *testing.T) {
+func TestRestoreWindowMonotonicNoDoubleCount(t *testing.T) {
 	a := newTestArbiter(t, testConfig())
 	mustRegister(t, a, "a", 10, 10)
-	s1 := mustOpen(t, a, "a", 0, 100, 5, 0)
-	s2 := mustOpen(t, a, "a", 0, 100, 100, 0)
-	if err := a.Admit(s1, 0, 3, 0); err != nil {
-		t.Fatalf("admit s1: %v", err)
+	s := mustOpen(t, a, "a", 0, 100, 1000, 0)
+	if err := a.Admit(s, 0, 3, 0); err != nil {
+		t.Fatalf("admit 3: %v", err)
 	}
-	if err := a.Admit(s2, 0, 4, 0); err != nil {
-		t.Fatalf("admit s2: %v", err)
+	if err := a.Admit(s, 0, 2, 1); err != nil {
+		t.Fatalf("admit 2: %v", err)
 	}
-	if n := a.Sweep(4); n != 0 {
-		t.Fatalf("Sweep(4)=%d", n)
+	data, err := a.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
 	}
-	if info, _ := a.TenantInfo("a"); info.Used != 7 {
-		t.Fatalf("used=%d before expiry", info.Used)
-	}
-	if n := a.Sweep(5); n != 1 {
-		t.Fatalf("Sweep(5)=%d, want 1", n)
-	}
-	if n := a.Sweep(5); n != 0 {
-		t.Fatalf("second Sweep(5)=%d, want 0", n)
-	}
-	info1, _ := a.SessionInfo(s1)
-	info2, _ := a.SessionInfo(s2)
-	if !info1.Expired || info1.Active || !info2.Active {
-		t.Fatalf("s1=%+v s2=%+v", info1, info2)
-	}
-	if tenant, _ := a.TenantInfo("a"); tenant.Used != 7 || tenant.ActiveSessions != 1 {
-		t.Fatalf("tenant after expiry: %+v", tenant)
+	if err := a.Admit(s, 0, 4, 2); err != nil {
+		t.Fatalf("admit 4: %v", err)
 	}
 	if n := a.Sweep(10); n != 0 {
 		t.Fatalf("Sweep(10)=%d, want 0", n)
 	}
-	if tenant, _ := a.TenantInfo("a"); tenant.Used != 0 {
-		t.Fatalf("used=%d after window prune", tenant.Used)
+	if info, _ := a.TenantInfo("a"); info.Used != 6 {
+		t.Fatalf("used before restore=%d, want 6", info.Used)
 	}
-	if usage, err := a.WindowUsage("a", 10); err != nil || usage != 0 {
-		t.Fatalf("usage=%d err=%v", usage, err)
+	if err := a.Restore(data); err != nil {
+		t.Fatalf("restore older window: %v", err)
 	}
-	stats := a.Stats()
-	if stats.WindowUsed != 0 || stats.Expired != 1 || stats.ActiveSessions != 1 {
-		t.Fatalf("stats: %+v", stats)
+	info, _ := a.TenantInfo("a")
+	if info.Used != 6 {
+		t.Fatalf("window rolled back or leaked: used=%d, want 6", info.Used)
+	}
+	if usage, err := a.WindowUsage("a", 10); err != nil || usage != 6 {
+		t.Fatalf("usage=%d err=%v, want 6", usage, err)
+	}
+	if err := a.Restore(data); err != nil {
+		t.Fatalf("second restore: %v", err)
+	}
+	if info, _ := a.TenantInfo("a"); info.Used != 6 {
+		t.Fatalf("double counted on restore: used=%d, want 6", info.Used)
+	}
+	if err := a.Admit(s, 0, 4, 10); err != nil {
+		t.Fatalf("exact quota after restore: %v", err)
+	}
+	if err := a.Admit(s, 0, 1, 10); !errors.Is(err, impl.ErrQuotaExhausted) {
+		t.Fatalf("quota after restore: got %v", err)
+	}
+	if err := a.AdvanceGeneration("a", 1); err != nil {
+		t.Fatalf("advance after restore: %v", err)
+	}
+	if info, _ := a.TenantInfo("a"); info.Used != 10 || info.Generation != 1 {
+		t.Fatalf("window rolled back on generation advance: %+v", info)
+	}
+	if _, err := a.OpenSession("a", 0, 10, 10, 10); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation after restore: got %v", err)
+	}
+	ns := mustOpen(t, a, "a", 1, 100, 1000, 10)
+	if err := a.Admit(ns, 1, 1, 10); !errors.Is(err, impl.ErrQuotaExhausted) {
+		t.Fatalf("generation advance refunded window: got %v", err)
+	}
+	data2, err := a.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot after advance: %v", err)
+	}
+	fresh := newTestArbiter(t, testConfig())
+	if err := fresh.Restore(data2); err != nil {
+		t.Fatalf("restore merged snapshot: %v", err)
+	}
+	freshInfo, err := fresh.TenantInfo("a")
+	if err != nil || freshInfo.Used != 10 || freshInfo.Generation != 1 {
+		t.Fatalf("merged snapshot window: %+v err=%v", freshInfo, err)
+	}
+}
+
+func TestRestoreDoesNotResurrectTerminalSessions(t *testing.T) {
+	a := newTestArbiter(t, testConfig())
+	mustRegister(t, a, "a", 10, 100)
+	s1 := mustOpen(t, a, "a", 0, 10, 5, 0)
+	s2 := mustOpen(t, a, "a", 0, 10, 100, 0)
+	if err := a.Admit(s1, 0, 2, 0); err != nil {
+		t.Fatalf("admit s1: %v", err)
+	}
+	if err := a.Admit(s2, 0, 3, 0); err != nil {
+		t.Fatalf("admit s2: %v", err)
+	}
+	data, err := a.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if n := a.Sweep(5); n != 1 {
+		t.Fatalf("Sweep(5)=%d, want 1", n)
+	}
+	if err := a.RevokeSession(s2); err != nil {
+		t.Fatalf("revoke s2: %v", err)
+	}
+	if err := a.Restore(data); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("terminal resurrection accepted: %v", err)
+	}
+	info1, _ := a.SessionInfo(s1)
+	info2, _ := a.SessionInfo(s2)
+	if info1.Active || !info1.Expired || info2.Active || !info2.Revoked {
+		t.Fatalf("terminal state changed: s1=%+v s2=%+v", info1, info2)
+	}
+	tenant, _ := a.TenantInfo("a")
+	if tenant.Used != 5 || tenant.ActiveSessions != 0 {
+		t.Fatalf("tenant after rejected restore: %+v", tenant)
+	}
+	if err := a.Admit(s1, 0, 1, 5); !errors.Is(err, impl.ErrSessionExpired) {
+		t.Fatalf("expired session revived: got %v", err)
+	}
+	if err := a.Admit(s2, 0, 1, 5); !errors.Is(err, impl.ErrSessionRevoked) {
+		t.Fatalf("revoked session revived: got %v", err)
+	}
+	if err := a.AdvanceGeneration("a", 1); err != nil {
+		t.Fatalf("advance: %v", err)
+	}
+	if _, err := a.OpenSession("a", 0, 10, 100, 6); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation reopened: got %v", err)
+	}
+	if err := a.Admit(s1, 0, 1, 6); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("expired old generation admit: got %v", err)
+	}
+	if err := a.Admit(s2, 0, 1, 6); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("revoked old generation admit: got %v", err)
+	}
+	fresh := mustOpen(t, a, "a", 1, 10, 100, 6)
+	if err := a.Admit(fresh, 1, 5, 6); err != nil {
+		t.Fatalf("admit new generation: %v", err)
+	}
+	if err := a.Admit(fresh, 1, 1, 6); !errors.Is(err, impl.ErrQuotaExhausted) {
+		t.Fatalf("quota leaked after terminal restore: got %v", err)
+	}
+	if info, _ := a.TenantInfo("a"); info.Used != 10 {
+		t.Fatalf("used=%d after exact fill", info.Used)
 	}
 }
 
@@ -742,38 +844,6 @@ func TestAdvanceGenerationRejectsRegressionAndUnknownTenant(t *testing.T) {
 	stats := a.Stats()
 	if stats.GenerationAdvances != 2 || stats.Rejected != 0 {
 		t.Fatalf("stats: %+v", stats)
-	}
-}
-
-func TestOldGenerationCannotReopenAfterAdvance(t *testing.T) {
-	a := newTestArbiter(t, testConfig())
-	mustRegister(t, a, "a", 10, 10)
-	old := mustOpen(t, a, "a", 0, 100, 100, 0)
-	if err := a.AdvanceGeneration("a", 1); err != nil {
-		t.Fatalf("advance to 1: %v", err)
-	}
-	if err := a.AdvanceGeneration("a", 2); err != nil {
-		t.Fatalf("advance to 2: %v", err)
-	}
-	if _, err := a.OpenSession("a", 0, 10, 10, 1); !errors.Is(err, impl.ErrGenerationStale) {
-		t.Fatalf("reopen generation 0: got %v", err)
-	}
-	if _, err := a.OpenSession("a", 1, 10, 10, 1); !errors.Is(err, impl.ErrGenerationStale) {
-		t.Fatalf("reopen generation 1: got %v", err)
-	}
-	fresh := mustOpen(t, a, "a", 2, 10, 10, 1)
-	if err := a.Admit(old, 0, 1, 1); !errors.Is(err, impl.ErrGenerationStale) {
-		t.Fatalf("old session old generation: got %v", err)
-	}
-	if err := a.Admit(old, 2, 1, 1); !errors.Is(err, impl.ErrGenerationStale) {
-		t.Fatalf("old session new generation: got %v", err)
-	}
-	if err := a.Admit(fresh, 2, 1, 1); err != nil {
-		t.Fatalf("fresh session admit: %v", err)
-	}
-	tenant, _ := a.TenantInfo("a")
-	if tenant.Used != 1 || tenant.ActiveSessions != 1 || tenant.Generation != 2 {
-		t.Fatalf("tenant: %+v", tenant)
 	}
 }
 
@@ -1078,39 +1148,73 @@ func TestConcurrentAdmit64WayQuotaExactness(t *testing.T) {
 	}
 }
 
-func TestConcurrentAdmit128WayQuotaExactness(t *testing.T) {
+func TestConcurrent128MixedGenerationWindowBoundary(t *testing.T) {
 	a := newTestArbiter(t, testConfig())
-	mustRegister(t, a, "a", 64, 1000)
-	s := mustOpen(t, a, "a", 0, 1<<20, 1000, 1)
-	var ok, quota, other int64
+	mustRegister(t, a, "a", 64, 10)
+	var oldIDs []uint64
+	for i := 0; i < 32; i++ {
+		id := mustOpen(t, a, "a", 0, 100, 1000, 0)
+		if err := a.Admit(id, 0, 1, 0); err != nil {
+			t.Fatalf("seed admit %d: %v", i, err)
+		}
+		oldIDs = append(oldIDs, id)
+	}
+	if err := a.AdvanceGeneration("a", 1); err != nil {
+		t.Fatalf("advance: %v", err)
+	}
+	var newIDs []uint64
+	for i := 0; i < 64; i++ {
+		newIDs = append(newIDs, mustOpen(t, a, "a", 1, 100, 1000, 0))
+	}
+	var oldStale, oldOK, newOK, newQuota, other int64
 	var wg sync.WaitGroup
-	for i := 0; i < 128; i++ {
+	for i := 0; i < 64; i++ {
 		wg.Add(1)
-		go func() {
+		go func(i int) {
 			defer wg.Done()
-			err := a.Admit(s, 0, 1, 1)
+			err := a.Admit(oldIDs[i%len(oldIDs)], 0, 1, 10)
 			switch {
+			case errors.Is(err, impl.ErrGenerationStale):
+				atomic.AddInt64(&oldStale, 1)
 			case err == nil:
-				atomic.AddInt64(&ok, 1)
-			case errors.Is(err, impl.ErrQuotaExhausted):
-				atomic.AddInt64(&quota, 1)
+				atomic.AddInt64(&oldOK, 1)
 			default:
 				atomic.AddInt64(&other, 1)
 			}
-		}()
+		}(i)
+	}
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			err := a.Admit(newIDs[i], 1, 1, 10)
+			switch {
+			case err == nil:
+				atomic.AddInt64(&newOK, 1)
+			case errors.Is(err, impl.ErrQuotaExhausted):
+				atomic.AddInt64(&newQuota, 1)
+			default:
+				atomic.AddInt64(&other, 1)
+			}
+		}(i)
 	}
 	wg.Wait()
-	if ok != 64 || quota != 64 || other != 0 {
-		t.Fatalf("ok=%d quota=%d other=%d, want 64/64/0", ok, quota, other)
+	if oldStale != 64 || oldOK != 0 {
+		t.Fatalf("old generation: stale=%d admitted=%d, want 64/0", oldStale, oldOK)
+	}
+	if newOK != 64 || newQuota != 0 || other != 0 {
+		t.Fatalf("window boundary: ok=%d quota=%d other=%d, want 64/0/0", newOK, newQuota, other)
 	}
 	tenant, _ := a.TenantInfo("a")
-	session, _ := a.SessionInfo(s)
-	if tenant.Used != 64 || session.Charged != 64 {
-		t.Fatalf("tenant=%+v session=%+v", tenant, session)
+	if tenant.Used != 64 || tenant.Generation != 1 || tenant.ActiveSessions != 64 {
+		t.Fatalf("tenant after boundary: %+v", tenant)
 	}
 	stats := a.Stats()
-	if stats.Admitted != 64 || stats.Rejected != 64 || stats.WindowUsed != 64 {
-		t.Fatalf("stats: %+v", stats)
+	if stats.Admitted != 96 || stats.Rejected != 64 || stats.Revoked != 32 || stats.WindowUsed != 64 {
+		t.Fatalf("stats after boundary: %+v", stats)
+	}
+	if err := a.Admit(newIDs[0], 1, 1, 10); !errors.Is(err, impl.ErrQuotaExhausted) {
+		t.Fatalf("boundary quota overflow: got %v", err)
 	}
 }
 
@@ -1176,5 +1280,46 @@ func TestTrapGenerationRevocationUnderConcurrentQuotaPressure(t *testing.T) {
 	stats := a.Stats()
 	if stats.Admitted != 64 || stats.Revoked != 64 || stats.Rejected != 192 {
 		t.Fatalf("stats after trap: %+v", stats)
+	}
+
+	clone := newTestArbiter(t, cfg)
+	mustRegister(t, clone, "x", 100, 1000)
+	x := mustOpen(t, clone, "x", 0, 1<<20, 1000, 0)
+	for i := 0; i < 64; i++ {
+		if err := clone.Admit(x, 0, 1, 0); err != nil {
+			t.Fatalf("clone seed admit %d: %v", i, err)
+		}
+	}
+	mustRegister(t, clone, "hot", 64, 1000)
+	if err := clone.AdvanceGeneration("hot", 1); err != nil {
+		t.Fatalf("clone advance: %v", err)
+	}
+	h := mustOpen(t, clone, "hot", 1, 1<<20, 1000, 1)
+	for i := 0; i < 64; i++ {
+		if err := clone.Admit(h, 1, 1, 1); err != nil {
+			t.Fatalf("clone hot admit %d: %v", i, err)
+		}
+	}
+	leaky, err := clone.Snapshot()
+	if err != nil {
+		t.Fatalf("clone snapshot: %v", err)
+	}
+	if err := a.Restore(leaky); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("leaky restore accepted: %v", err)
+	}
+	tenant, _ = a.TenantInfo("hot")
+	if tenant.Used != 64 || tenant.ActiveSessions != 128 || tenant.Generation != 1 {
+		t.Fatalf("quota leak after failed restore: %+v", tenant)
+	}
+	if _, err := a.TenantInfo("x"); !errors.Is(err, impl.ErrTenantUnknown) {
+		t.Fatalf("partial tenant merge after failed restore: %v", err)
+	}
+	stats = a.Stats()
+	if stats.Admitted != 64 || stats.Revoked != 64 || stats.Rejected != 192 {
+		t.Fatalf("stats changed after failed restore: %+v", stats)
+	}
+	probe := mustOpen(t, a, "hot", 1, 1, 100, 1)
+	if err := a.Admit(probe, 1, 1, 1); !errors.Is(err, impl.ErrQuotaExhausted) {
+		t.Fatalf("window quota leaked after failed restore: got %v", err)
 	}
 }
