@@ -73,6 +73,13 @@ func TestRegisterTenantRejectsInvalidAndDuplicate(t *testing.T) {
 	if err != nil || info.Quota != 10 || info.Used != 0 || info.Epoch != 0 {
 		t.Fatalf("unexpected tenant info: %+v err=%v", info, err)
 	}
+	cfg := testConfig()
+	cfg.MaxTenants = 1
+	small := newTestGuard(t, cfg)
+	mustTenant(t, small, "a", 10)
+	if err := small.RegisterTenant("b", 10); !errors.Is(err, impl.ErrCapacityExceeded) {
+		t.Fatalf("max tenants: got %v", err)
+	}
 }
 
 func TestAcquireRejectsUnknownTenant(t *testing.T) {
@@ -303,16 +310,6 @@ func TestMaxLeasesCapacityRejected(t *testing.T) {
 	mustAcquire(t, g, "a", 0, 1, 5, 0)
 }
 
-func TestMaxTenantsCapacityRejected(t *testing.T) {
-	cfg := testConfig()
-	cfg.MaxTenants = 1
-	g := newTestGuard(t, cfg)
-	mustTenant(t, g, "a", 10)
-	if err := g.RegisterTenant("b", 10); !errors.Is(err, impl.ErrCapacityExceeded) {
-		t.Fatalf("expected ErrCapacityExceeded, got %v", err)
-	}
-}
-
 func TestSnapshotRestoreRoundTrip(t *testing.T) {
 	g := newTestGuard(t, testConfig())
 	mustTenant(t, g, "a", 10)
@@ -409,6 +406,37 @@ func TestRestorePreservesEpochAndRejectsOldEpochReuse(t *testing.T) {
 		t.Fatalf("old epoch after restore: got %v", err)
 	}
 	mustAcquire(t, other, "a", 3, 1, 1, 0)
+}
+
+func TestRestoreMissingTenantKeepsGenerationFloor(t *testing.T) {
+	g := newTestGuard(t, testConfig())
+	mustTenant(t, g, "a", 10)
+	if err := g.AdvanceEpoch("a", 5); err != nil {
+		t.Fatalf("AdvanceEpoch failed: %v", err)
+	}
+	empty := newTestGuard(t, testConfig())
+	data, err := empty.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	if err := g.Restore(data); err != nil {
+		t.Fatalf("partial Restore failed: %v", err)
+	}
+	if _, err := g.TenantInfo("a"); !errors.Is(err, impl.ErrTenantUnknown) {
+		t.Fatalf("missing tenant should be absent after restore: %v", err)
+	}
+	mustTenant(t, g, "a", 10)
+	info, err := g.TenantInfo("a")
+	if err != nil || info.Epoch != 5 {
+		t.Fatalf("generation floor lost: %+v err=%v", info, err)
+	}
+	if _, err := g.Acquire("a", 0, 1, 1, 0); !errors.Is(err, impl.ErrEpochStale) {
+		t.Fatalf("old epoch 0 accepted: %v", err)
+	}
+	if _, err := g.Acquire("a", 4, 1, 1, 0); !errors.Is(err, impl.ErrEpochStale) {
+		t.Fatalf("old epoch 4 accepted: %v", err)
+	}
+	mustAcquire(t, g, "a", 5, 1, 1, 0)
 }
 
 func TestConcurrentAcquire64ExactQuota(t *testing.T) {
