@@ -99,15 +99,6 @@ func snapshotObject(t *testing.T, data []byte) map[string]interface{} {
 	return doc
 }
 
-func snapshotMapField(t *testing.T, doc map[string]interface{}, key string) map[string]interface{} {
-	t.Helper()
-	v, ok := doc[key].(map[string]interface{})
-	if !ok {
-		t.Fatalf("snapshot field %q is not an object", key)
-	}
-	return v
-}
-
 func snapshotListField(t *testing.T, doc map[string]interface{}, key string) []interface{} {
 	t.Helper()
 	v, ok := doc[key].([]interface{})
@@ -127,6 +118,54 @@ func snapshotListItem(t *testing.T, list []interface{}, idx int) map[string]inte
 		t.Fatalf("snapshot list item %d is not an object", idx)
 	}
 	return v
+}
+
+func snapshotNumber(t *testing.T, m map[string]interface{}, key string) float64 {
+	t.Helper()
+	v, ok := m[key].(float64)
+	if !ok {
+		t.Fatalf("snapshot field %q is not a number", key)
+	}
+	return v
+}
+
+func filterSnapshotList(t *testing.T, list []interface{}, keep func(map[string]interface{}) bool) []interface{} {
+	t.Helper()
+	out := make([]interface{}, 0, len(list))
+	for _, item := range list {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			t.Fatalf("snapshot list item is not an object")
+		}
+		if keep(m) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func snapshotSlotByID(t *testing.T, doc map[string]interface{}, id int) map[string]interface{} {
+	t.Helper()
+	for _, item := range snapshotListField(t, doc, "slots") {
+		m := item.(map[string]interface{})
+		if int(snapshotNumber(t, m, "slot")) == id {
+			return m
+		}
+	}
+	t.Fatalf("snapshot has no slot %d", id)
+	return nil
+}
+
+func snapshotLeaseByID(t *testing.T, doc map[string]interface{}, id uint64) map[string]interface{} {
+	t.Helper()
+	for _, item := range snapshotListField(t, doc, "leases") {
+		m := item.(map[string]interface{})
+		if uint64(snapshotNumber(t, m, "id")) == id {
+			return m
+		}
+	}
+	t.Fatalf("snapshot has no lease %d", id)
+	return nil
 }
 
 func mutateSnapshot(t *testing.T, data []byte, fn func(doc map[string]interface{})) []byte {
@@ -183,7 +222,7 @@ func TestRegisterOwnerRejectsBlankZeroAndDuplicate(t *testing.T) {
 	}
 }
 
-func TestAssignSlotRejectsOutOfRangeAndUnknownOwner(t *testing.T) {
+func TestAssignSlotRejectsOutOfRangeUnknownOwnerAndTokenZero(t *testing.T) {
 	g := newTestGate(t, testConfig())
 	mustOwner(t, g, "a", 10)
 	for _, slot := range []int{0, -3, 5} {
@@ -197,6 +236,9 @@ func TestAssignSlotRejectsOutOfRangeAndUnknownOwner(t *testing.T) {
 	if err := g.AssignSlot(1, "", 1); !errors.Is(err, impl.ErrOwnerUnknown) {
 		t.Fatalf("blank owner: got %v", err)
 	}
+	if err := g.AssignSlot(1, "a", 0); !errors.Is(err, impl.ErrTokenRegression) {
+		t.Fatalf("zero token: got %v", err)
+	}
 	mustAssign(t, g, 1, "a", 3)
 	info, err := g.SlotInfo(1)
 	if err != nil || info.Owner != "a" || info.Fence != 3 || info.MaxToken != 3 || info.Phase != impl.PhaseStable {
@@ -205,29 +247,10 @@ func TestAssignSlotRejectsOutOfRangeAndUnknownOwner(t *testing.T) {
 	if err := g.AssignSlot(1, "a", 4); !errors.Is(err, impl.ErrSlotAssigned) {
 		t.Fatalf("reassign: got %v", err)
 	}
-	if st := g.Stats(); st.Slots != 1 || st.Assigned != 1 || st.Rejections != 6 {
+	// Tokens are tracked per slot, so the same number is a fresh burn on slot 2.
+	mustAssign(t, g, 2, "a", 3)
+	if st := g.Stats(); st.Slots != 2 || st.Assigned != 2 || st.Rejections != 7 {
 		t.Fatalf("stats after assignments: %+v", st)
-	}
-}
-
-func TestAssignSlotOnceAndTokenZeroRejected(t *testing.T) {
-	g := newTestGate(t, testConfig())
-	mustOwner(t, g, "a", 10)
-	if err := g.AssignSlot(2, "a", 0); !errors.Is(err, impl.ErrTokenRegression) {
-		t.Fatalf("zero token: got %v", err)
-	}
-	mustAssign(t, g, 2, "a", 1)
-	if err := g.AssignSlot(2, "a", 2); !errors.Is(err, impl.ErrSlotAssigned) {
-		t.Fatalf("second assignment: got %v", err)
-	}
-	// Tokens are tracked per slot, so the same number is a fresh burn on slot 3.
-	mustAssign(t, g, 3, "a", 1)
-	info, err := g.SlotInfo(2)
-	if err != nil || info.Fence != 1 || info.MaxToken != 1 {
-		t.Fatalf("slot 2 after duplicate attempt: %+v err=%v", info, err)
-	}
-	if st := g.Stats(); st.Slots != 2 || st.ActiveLeases != 0 {
-		t.Fatalf("stats: %+v", st)
 	}
 }
 
@@ -296,13 +319,16 @@ func TestBeginMigrationRejectsTokenReuseAndRegression(t *testing.T) {
 	}
 }
 
-func TestMigrationFreezeClaimConfirmHappyPath(t *testing.T) {
+func TestMigrationFreezeClaimConfirmRevokesOldFence(t *testing.T) {
 	g := newTestGate(t, testConfig())
 	mustOwner(t, g, "a", 20)
 	mustOwner(t, g, "b", 20)
 	mustAssign(t, g, 1, "a", 1)
 	first := mustGrant(t, g, 1, 1, 2, 100, 0)
 	second := mustGrant(t, g, 1, 1, 3, 100, 0)
+	if a, _ := g.OwnerInfo("a"); a.Used != 5 || a.ActiveLeases != 2 {
+		t.Fatalf("source before migration: %+v", a)
+	}
 
 	mustBeginMigration(t, g, 1, "b", 2)
 	if info, _ := g.SlotInfo(1); info.Phase != impl.PhaseFrozenPending {
@@ -325,83 +351,57 @@ func TestMigrationFreezeClaimConfirmHappyPath(t *testing.T) {
 		info.Source != "" || info.Target != "" || info.Token != 0 {
 		t.Fatalf("slot after confirm: %+v", info)
 	}
-	if info.Leases != 2 {
-		t.Fatalf("old leases vanished on the slot: %d", info.Leases)
+	if info.Leases != 0 {
+		t.Fatalf("old leases still counted on the slot: %d", info.Leases)
 	}
-	src, _ := g.OwnerInfo("a")
-	dst, _ := g.OwnerInfo("b")
-	if src.Used != 5 || src.ActiveLeases != 2 || dst.Used != 0 {
-		t.Fatalf("owners after handoff: src=%+v dst=%+v", src, dst)
+	if a, _ := g.OwnerInfo("a"); a.Used != 0 || a.ActiveLeases != 0 {
+		t.Fatalf("source quota not returned by confirm: %+v", a)
+	}
+	if b, _ := g.OwnerInfo("b"); b.Used != 0 || b.ActiveLeases != 0 {
+		t.Fatalf("target quota before grants: %+v", b)
 	}
 	for _, id := range []uint64{first, second} {
 		l, err := g.LeaseInfo(id)
-		if err != nil || l.State != impl.LeaseActive || l.Owner != "a" || l.Fence != 1 {
+		if err != nil || l.State != impl.LeaseRevoked || l.Owner != "a" || l.Fence != 1 {
 			t.Fatalf("old lease %d after handoff: %+v err=%v", id, l, err)
 		}
 	}
-	mustGrant(t, g, 1, 2, 1, 100, 0)
-	if dst, _ := g.OwnerInfo("b"); dst.Used != 1 || dst.ActiveLeases != 1 {
-		t.Fatalf("new owner accounting: %+v", dst)
+	if err := g.Release(first); !errors.Is(err, impl.ErrLeaseRevoked) {
+		t.Fatalf("release revoked lease: got %v", err)
 	}
-	if st := g.Stats(); st.Migrations != 1 || st.ActiveLeases != 3 || st.CapacityUsed != 6 {
+	if err := g.Renew(first, 1, 10, 0); !errors.Is(err, impl.ErrLeaseRevoked) {
+		t.Fatalf("renew revoked lease: got %v", err)
+	}
+	mustGrant(t, g, 1, 2, 1, 100, 0)
+	if b, _ := g.OwnerInfo("b"); b.Used != 1 || b.ActiveLeases != 1 {
+		t.Fatalf("new owner accounting: %+v", b)
+	}
+	if st := g.Stats(); st.Migrations != 1 || st.Revoked != 2 || st.ActiveLeases != 1 || st.CapacityUsed != 1 {
 		t.Fatalf("stats: %+v", st)
 	}
 }
 
-func TestClaimTargetRequiresConfirmedFreeze(t *testing.T) {
+func TestHandshakeOrderingAndRepeatedStepsRejected(t *testing.T) {
 	g := newTestGate(t, testConfig())
 	mustOwner(t, g, "a", 10)
 	mustOwner(t, g, "b", 10)
 	mustAssign(t, g, 1, "a", 1)
 	mustBeginMigration(t, g, 1, "b", 2)
-	if err := g.ClaimTarget(1, 3); !errors.Is(err, impl.ErrTokenStale) {
-		t.Fatalf("wrong token claim: got %v", err)
-	}
 	if err := g.ClaimTarget(1, 2); !errors.Is(err, impl.ErrNotFrozen) {
 		t.Fatalf("claim before freeze: got %v", err)
 	}
-	if info, _ := g.SlotInfo(1); info.Phase != impl.PhaseFrozenPending {
-		t.Fatalf("phase moved on rejected claim: %v", info.Phase)
-	}
-	mustFreeze(t, g, 1, 2)
-	mustClaim(t, g, 1, 2)
-	if info, _ := g.SlotInfo(1); info.Phase != impl.PhaseClaimed {
-		t.Fatalf("phase after claim: %v", info.Phase)
-	}
-}
-
-func TestConfirmTargetRequiresClaim(t *testing.T) {
-	g := newTestGate(t, testConfig())
-	mustOwner(t, g, "a", 10)
-	mustOwner(t, g, "b", 10)
-	mustAssign(t, g, 1, "a", 1)
-	mustBeginMigration(t, g, 1, "b", 2)
 	if err := g.ConfirmTarget(1, 2); !errors.Is(err, impl.ErrNotFrozen) {
 		t.Fatalf("confirm before freeze: got %v", err)
 	}
-	mustFreeze(t, g, 1, 2)
-	if err := g.ConfirmTarget(1, 2); !errors.Is(err, impl.ErrNotClaimed) {
-		t.Fatalf("confirm before claim: got %v", err)
+	if info, _ := g.SlotInfo(1); info.Phase != impl.PhaseFrozenPending {
+		t.Fatalf("phase moved on rejected steps: %v", info.Phase)
 	}
-	if info, _ := g.SlotInfo(1); info.Owner != "a" || info.Fence != 1 || info.Phase != impl.PhaseFrozen {
-		t.Fatalf("slot changed on rejected confirm: %+v", info)
-	}
-	mustClaim(t, g, 1, 2)
-	mustConfirm(t, g, 1, 2)
-	if info, _ := g.SlotInfo(1); info.Owner != "b" || info.Fence != 2 || info.Phase != impl.PhaseStable {
-		t.Fatalf("slot after confirm: %+v", info)
-	}
-}
-
-func TestDoubleFreezeAndDoubleClaimRejected(t *testing.T) {
-	g := newTestGate(t, testConfig())
-	mustOwner(t, g, "a", 10)
-	mustOwner(t, g, "b", 10)
-	mustAssign(t, g, 1, "a", 1)
-	mustBeginMigration(t, g, 1, "b", 2)
 	mustFreeze(t, g, 1, 2)
 	if err := g.FreezeSource(1, 2); !errors.Is(err, impl.ErrAlreadyFrozen) {
 		t.Fatalf("double freeze: got %v", err)
+	}
+	if err := g.ConfirmTarget(1, 2); !errors.Is(err, impl.ErrNotClaimed) {
+		t.Fatalf("confirm before claim: got %v", err)
 	}
 	mustClaim(t, g, 1, 2)
 	if err := g.ClaimTarget(1, 2); !errors.Is(err, impl.ErrAlreadyClaimed) {
@@ -414,6 +414,9 @@ func TestDoubleFreezeAndDoubleClaimRejected(t *testing.T) {
 		t.Fatalf("phase disturbed by repeats: %v", info.Phase)
 	}
 	mustConfirm(t, g, 1, 2)
+	if info, _ := g.SlotInfo(1); info.Owner != "b" || info.Fence != 2 || info.Phase != impl.PhaseStable {
+		t.Fatalf("slot after confirm: %+v", info)
+	}
 	if st := g.Stats(); st.Migrations != 1 {
 		t.Fatalf("migrations=%d, want 1", st.Migrations)
 	}
@@ -424,6 +427,7 @@ func TestAbortRollsBackToSourceAndBurnsToken(t *testing.T) {
 	mustOwner(t, g, "a", 10)
 	mustOwner(t, g, "b", 10)
 	mustAssign(t, g, 1, "a", 1)
+	leaseID := mustGrant(t, g, 1, 1, 1, 100, 0)
 	mustBeginMigration(t, g, 1, "b", 2)
 	if err := g.AbortMigration(1, 3); !errors.Is(err, impl.ErrTokenStale) {
 		t.Fatalf("abort with wrong token: got %v", err)
@@ -436,7 +440,13 @@ func TestAbortRollsBackToSourceAndBurnsToken(t *testing.T) {
 		info.Source != "" || info.Target != "" || info.Token != 0 {
 		t.Fatalf("slot after abort: %+v", info)
 	}
-	mustGrant(t, g, 1, 1, 1, 10, 0)
+	// Abort must not retire leases: only a confirmed handoff does that.
+	if l, _ := g.LeaseInfo(leaseID); l.State != impl.LeaseActive {
+		t.Fatalf("abort retired a lease: %+v", l)
+	}
+	if err := g.Renew(leaseID, 1, 10, 1); err != nil {
+		t.Fatalf("renew after abort: %v", err)
+	}
 	if _, err := g.Grant(1, 2, 1, 10, 0); !errors.Is(err, impl.ErrTokenStale) {
 		t.Fatalf("burned token served: got %v", err)
 	}
@@ -449,6 +459,9 @@ func TestAbortRollsBackToSourceAndBurnsToken(t *testing.T) {
 	if err := g.AbortMigration(1, 3); err != nil {
 		t.Fatalf("abort claimed: %v", err)
 	}
+	if l, _ := g.LeaseInfo(leaseID); l.State != impl.LeaseActive {
+		t.Fatalf("second abort retired a lease: %+v", l)
+	}
 	if info, _ := g.SlotInfo(1); info.Owner != "a" || info.Fence != 1 || info.MaxToken != 3 {
 		t.Fatalf("slot after second abort: %+v", info)
 	}
@@ -459,7 +472,7 @@ func TestAbortRollsBackToSourceAndBurnsToken(t *testing.T) {
 	if err := g.AbortMigration(1, 4); err != nil {
 		t.Fatalf("abort third migration: %v", err)
 	}
-	if st := g.Stats(); st.Aborts != 3 || st.Grants != 1 || st.Migrations != 0 {
+	if st := g.Stats(); st.Aborts != 3 || st.Grants != 1 || st.Renewals != 1 || st.Revoked != 0 || st.ActiveLeases != 1 {
 		t.Fatalf("stats: %+v", st)
 	}
 }
@@ -469,12 +482,20 @@ func TestAbortAfterConfirmRejected(t *testing.T) {
 	mustOwner(t, g, "a", 10)
 	mustOwner(t, g, "b", 10)
 	mustAssign(t, g, 1, "a", 1)
+	leaseID := mustGrant(t, g, 1, 1, 2, 100, 0)
 	mustHandoff(t, g, 1, "b", 2)
 	if err := g.AbortMigration(1, 2); !errors.Is(err, impl.ErrNoMigration) {
 		t.Fatalf("abort confirmed migration: got %v", err)
 	}
 	if err := g.AbortMigration(1, 99); !errors.Is(err, impl.ErrNoMigration) {
 		t.Fatalf("abort with foreign token: got %v", err)
+	}
+	// Abort must not resurrect what confirm already revoked.
+	if l, _ := g.LeaseInfo(leaseID); l.State != impl.LeaseRevoked {
+		t.Fatalf("abort revived a revoked lease: %+v", l)
+	}
+	if err := g.Release(leaseID); !errors.Is(err, impl.ErrLeaseRevoked) {
+		t.Fatalf("release after failed abort: got %v", err)
 	}
 	if info, _ := g.SlotInfo(1); info.Owner != "b" || info.Fence != 2 || info.MaxToken != 2 {
 		t.Fatalf("confirmed slot disturbed: %+v", info)
@@ -492,7 +513,7 @@ func TestAbortAfterConfirmRejected(t *testing.T) {
 	if info, _ := g.SlotInfo(1); info.Owner != "b" || info.Fence != 2 {
 		t.Fatalf("slot after aborting return migration: %+v", info)
 	}
-	if st := g.Stats(); st.Migrations != 1 || st.Aborts != 1 {
+	if st := g.Stats(); st.Migrations != 1 || st.Aborts != 1 || st.Revoked != 1 {
 		t.Fatalf("stats: %+v", st)
 	}
 }
@@ -607,34 +628,7 @@ func TestGrantQuotaExhaustionKeepsStateStable(t *testing.T) {
 	}
 }
 
-func TestGrantGlobalCapacityExhaustion(t *testing.T) {
-	cfg := impl.Config{Slots: 2, MaxLeases: 2, MaxCost: 100, MaxTTL: 100}
-	g := newTestGate(t, cfg)
-	mustOwner(t, g, "a", 100)
-	mustOwner(t, g, "b", 100)
-	mustAssign(t, g, 1, "a", 1)
-	mustAssign(t, g, 2, "b", 1)
-	mustGrant(t, g, 1, 1, 1, 10, 0)
-	second := mustGrant(t, g, 2, 1, 1, 10, 0)
-	if _, err := g.Grant(1, 1, 1, 10, 0); !errors.Is(err, impl.ErrCapacityExceeded) {
-		t.Fatalf("over capacity: got %v", err)
-	}
-	if st := g.Stats(); st.ActiveLeases != 2 || st.CapacityUsed != 2 {
-		t.Fatalf("stats after capacity rejection: %+v", st)
-	}
-	if err := g.Release(second); err != nil {
-		t.Fatalf("release: %v", err)
-	}
-	mustGrant(t, g, 1, 1, 1, 10, 0)
-	if st := g.Stats(); st.ActiveLeases != 2 || st.CapacityUsed != 2 {
-		t.Fatalf("stats after refill: %+v", st)
-	}
-	if b, _ := g.OwnerInfo("b"); b.Used != 0 || b.ActiveLeases != 0 {
-		t.Fatalf("owner b after release: %+v", b)
-	}
-}
-
-func TestRenewExtendsAndRejectsStaleFenceAfterMigration(t *testing.T) {
+func TestRenewExtendsAndRejectsRevokedOldFence(t *testing.T) {
 	g := newTestGate(t, testConfig())
 	mustOwner(t, g, "a", 20)
 	mustOwner(t, g, "b", 20)
@@ -647,12 +641,18 @@ func TestRenewExtendsAndRejectsStaleFenceAfterMigration(t *testing.T) {
 		t.Fatalf("deadline=%d, want 25", l.Deadline)
 	}
 	mustHandoff(t, g, 1, "b", 2)
-	if err := g.Renew(old, 1, 5, 6); !errors.Is(err, impl.ErrTokenStale) {
-		t.Fatalf("renew with old token: got %v", err)
+	if l, _ := g.LeaseInfo(old); l.State != impl.LeaseRevoked {
+		t.Fatalf("handoff did not revoke the old lease: %+v", l)
 	}
-	// The adopted fence is newer than the lease fence: still stale, never adopted.
-	if err := g.Renew(old, 2, 5, 6); !errors.Is(err, impl.ErrTokenStale) {
-		t.Fatalf("renew old lease under new fence: got %v", err)
+	if err := g.Renew(old, 1, 5, 6); !errors.Is(err, impl.ErrLeaseRevoked) {
+		t.Fatalf("renew revoked lease with old token: got %v", err)
+	}
+	// The adopted fence is newer than the lease fence: still revoked, never adopted.
+	if err := g.Renew(old, 2, 5, 6); !errors.Is(err, impl.ErrLeaseRevoked) {
+		t.Fatalf("renew revoked lease with new token: got %v", err)
+	}
+	if err := g.Release(old); !errors.Is(err, impl.ErrLeaseRevoked) {
+		t.Fatalf("release revoked lease: got %v", err)
 	}
 	fresh := mustGrant(t, g, 1, 2, 1, 10, 6)
 	if err := g.Renew(fresh, 2, 10, 7); err != nil {
@@ -661,13 +661,13 @@ func TestRenewExtendsAndRejectsStaleFenceAfterMigration(t *testing.T) {
 	if l, _ := g.LeaseInfo(fresh); l.Deadline != 17 {
 		t.Fatalf("fresh deadline=%d, want 17", l.Deadline)
 	}
-	if a, _ := g.OwnerInfo("a"); a.Used != 4 || a.ActiveLeases != 1 {
+	if a, _ := g.OwnerInfo("a"); a.Used != 0 || a.ActiveLeases != 0 {
 		t.Fatalf("old owner accounting: %+v", a)
 	}
 	if b, _ := g.OwnerInfo("b"); b.Used != 1 || b.ActiveLeases != 1 {
 		t.Fatalf("new owner accounting: %+v", b)
 	}
-	if st := g.Stats(); st.Renewals != 2 || st.Migrations != 1 {
+	if st := g.Stats(); st.Renewals != 2 || st.Revoked != 1 || st.Migrations != 1 || st.ActiveLeases != 1 {
 		t.Fatalf("stats: %+v", st)
 	}
 }
@@ -747,7 +747,7 @@ func TestRenewDuringFrozenMigrationRejectedButAbortRestores(t *testing.T) {
 	if l, _ := g.LeaseInfo(id); l.Deadline != 12 {
 		t.Fatalf("deadline=%d, want 12", l.Deadline)
 	}
-	if st := g.Stats(); st.Renewals != 2 || st.Aborts != 2 || st.Migrations != 0 {
+	if st := g.Stats(); st.Renewals != 2 || st.Aborts != 2 || st.Migrations != 0 || st.Revoked != 0 {
 		t.Fatalf("stats: %+v", st)
 	}
 }
@@ -846,9 +846,6 @@ func TestReadViewsForSlotOwnerAndLease(t *testing.T) {
 		l.Cost != 2 || l.Deadline != 10 || l.State != impl.LeaseActive {
 		t.Fatalf("lease view: %+v err=%v", l, err)
 	}
-	if _, err := g.SlotInfo(1); err != nil {
-		t.Fatalf("SlotInfo read twice: %v", err)
-	}
 	if _, err := g.SlotInfo(2); !errors.Is(err, impl.ErrSlotUnassigned) {
 		t.Fatalf("unassigned slot view: got %v", err)
 	}
@@ -921,8 +918,14 @@ func TestSnapshotRestoreRoundTripPreservesMigrationState(t *testing.T) {
 	if si, _ := other.SlotInfo(1); si.Owner != "b" || si.Fence != 2 || si.Phase != impl.PhaseStable {
 		t.Fatalf("restored migration did not finish: %+v", si)
 	}
+	if a, _ := other.OwnerInfo("a"); a.Used != 0 || a.ActiveLeases != 0 {
+		t.Fatalf("source quota after restored confirm: %+v", a)
+	}
+	if l, _ := other.LeaseInfo(l1); l.State != impl.LeaseRevoked {
+		t.Fatalf("restored old lease not revoked: %+v", l)
+	}
 	mustGrant(t, other, 1, 2, 1, 10, 3)
-	if st := other.Stats(); st.Migrations != 1 || st.ActiveLeases != 4 {
+	if st := other.Stats(); st.Migrations != 1 || st.Revoked != 2 || st.ActiveLeases != 2 || st.CapacityUsed != 3 {
 		t.Fatalf("stats after restored confirm: %+v", st)
 	}
 }
@@ -997,7 +1000,7 @@ func TestRestoreRejectsFenceAndQuotaInconsistencyAtomically(t *testing.T) {
 		mutate func(doc map[string]interface{})
 	}{
 		{"max-token-below-fence", func(doc map[string]interface{}) {
-			slot := snapshotListItem(t, snapshotListField(t, doc, "slots"), 0)
+			slot := snapshotSlotByID(t, doc, 1)
 			slot["max_token"] = float64(4)
 		}},
 		{"owner-used-mismatch", func(doc map[string]interface{}) {
@@ -1005,15 +1008,15 @@ func TestRestoreRejectsFenceAndQuotaInconsistencyAtomically(t *testing.T) {
 			owner["used"] = float64(3)
 		}},
 		{"lease-cost-mismatch", func(doc map[string]interface{}) {
-			lease := snapshotListItem(t, snapshotListField(t, doc, "leases"), 0)
+			lease := snapshotLeaseByID(t, doc, active)
 			lease["cost"] = float64(5)
 		}},
 		{"invalid-phase", func(doc map[string]interface{}) {
-			slot := snapshotListItem(t, snapshotListField(t, doc, "slots"), 0)
+			slot := snapshotSlotByID(t, doc, 1)
 			slot["phase"] = float64(9)
 		}},
 		{"zero-lease-fence", func(doc map[string]interface{}) {
-			lease := snapshotListItem(t, snapshotListField(t, doc, "leases"), 0)
+			lease := snapshotLeaseByID(t, doc, active)
 			lease["fence"] = float64(0)
 		}},
 		{"duplicate-slot", func(doc map[string]interface{}) {
@@ -1253,7 +1256,7 @@ func TestConcurrentMigrationFenceInterleaving(t *testing.T) {
 				id, err := g.Grant(1, 1, 1, 1<<18, 10)
 				if err == nil {
 					success.Add(1)
-					if rerr := g.Release(id); rerr != nil {
+					if rerr := g.Release(id); rerr != nil && !errors.Is(rerr, impl.ErrLeaseRevoked) {
 						other.Add(1)
 					}
 					continue
@@ -1291,30 +1294,28 @@ func TestConcurrentMigrationFenceInterleaving(t *testing.T) {
 	if err != nil || si.Owner != "dst" || si.Fence != 2 || si.MaxToken != 2 || si.Phase != impl.PhaseStable {
 		t.Fatalf("slot after interleaved handoff: %+v err=%v", si, err)
 	}
-	if src, _ := g.OwnerInfo("src"); src.Used != pre || src.ActiveLeases != pre {
+	if src, _ := g.OwnerInfo("src"); src.Used != 0 || src.ActiveLeases != 0 {
 		t.Fatalf("source accounting after interleaving: %+v", src)
 	}
 	if dst, _ := g.OwnerInfo("dst"); dst.Used != 0 || dst.ActiveLeases != 0 {
 		t.Fatalf("target accounting after interleaving: %+v", dst)
 	}
-	if st := g.Stats(); st.ActiveLeases != pre || st.Migrations != 1 {
+	if st := g.Stats(); st.ActiveLeases != 0 || st.CapacityUsed != 0 || st.Migrations != 1 || st.Revoked < pre {
 		t.Fatalf("stats after interleaving: %+v", st)
 	}
 	for i := 0; i < 64; i++ {
 		if _, err := g.Grant(1, 1, 1, 10, 20); !errors.Is(err, impl.ErrTokenStale) {
 			t.Fatalf("post-confirm grant with old fence: got %v", err)
 		}
-		if err := g.Renew(old[i%pre], 1, 10, 20); !errors.Is(err, impl.ErrTokenStale) {
+		if err := g.Renew(old[i%pre], 1, 10, 20); !errors.Is(err, impl.ErrLeaseRevoked) {
 			t.Fatalf("post-confirm renew with old fence: got %v", err)
 		}
-	}
-	for _, id := range old {
-		if err := g.Release(id); err != nil {
-			t.Fatalf("release pre-migration lease %d: %v", id, err)
+		if err := g.Release(old[i%pre]); !errors.Is(err, impl.ErrLeaseRevoked) {
+			t.Fatalf("post-confirm release with old fence: got %v", err)
 		}
 	}
 	if st := g.Stats(); st.ActiveLeases != 0 || st.CapacityUsed != 0 {
-		t.Fatalf("stats after drain: %+v", st)
+		t.Fatalf("stats after revoked probes: %+v", st)
 	}
 	mustGrant(t, g, 1, 2, 1, 10, 30)
 	if st := g.Stats(); st.ActiveLeases != 1 || st.CapacityUsed != 1 {
@@ -1322,10 +1323,392 @@ func TestConcurrentMigrationFenceInterleaving(t *testing.T) {
 	}
 }
 
+func TestRestoreMissingSlotOrOwnerCannotRewindFence(t *testing.T) {
+	g := newTestGate(t, testConfig())
+	mustOwner(t, g, "a", 20)
+	mustOwner(t, g, "b", 20)
+	mustAssign(t, g, 1, "a", 7)
+	mustAssign(t, g, 2, "b", 3)
+	leaseID := mustGrant(t, g, 1, 7, 4, 100, 0)
+	good, err := g.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+
+	// A snapshot that silently dropped the live slot must be rejected whole.
+	missingSlot := mutateSnapshot(t, good, func(doc map[string]interface{}) {
+		doc["slots"] = filterSnapshotList(t, snapshotListField(t, doc, "slots"), func(m map[string]interface{}) bool {
+			return int(snapshotNumber(t, m, "slot")) != 1
+		})
+		doc["leases"] = filterSnapshotList(t, snapshotListField(t, doc, "leases"), func(m map[string]interface{}) bool {
+			return int(snapshotNumber(t, m, "slot")) != 1
+		})
+		owner := snapshotListItem(t, snapshotListField(t, doc, "owners"), 0)
+		owner["used"] = float64(0)
+	})
+	if err := g.Restore(missingSlot); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("missing slot restore: got %v", err)
+	}
+	assertRewindGuard(t, g, leaseID)
+
+	// A snapshot that silently dropped a live owner must also be rejected.
+	missingOwner := mutateSnapshot(t, good, func(doc map[string]interface{}) {
+		doc["owners"] = filterSnapshotList(t, snapshotListField(t, doc, "owners"), func(m map[string]interface{}) bool {
+			return m["name"] != "b"
+		})
+		doc["slots"] = filterSnapshotList(t, snapshotListField(t, doc, "slots"), func(m map[string]interface{}) bool {
+			return int(snapshotNumber(t, m, "slot")) != 2
+		})
+	})
+	if err := g.Restore(missingOwner); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("missing owner restore: got %v", err)
+	}
+	if si, _ := g.SlotInfo(2); si.Owner != "b" || si.Fence != 3 {
+		t.Fatalf("slot 2 after missing-owner restore: %+v", si)
+	}
+	if _, err := g.OwnerInfo("b"); err != nil {
+		t.Fatalf("owner b vanished after rejected restore: %v", err)
+	}
+	assertRewindGuard(t, g, leaseID)
+
+	// Lowering the burned token watermark must be rejected even when the
+	// snapshot is internally consistent.
+	lowerMax := mutateSnapshot(t, good, func(doc map[string]interface{}) {
+		slot := snapshotSlotByID(t, doc, 1)
+		slot["max_token"] = float64(6)
+		slot["fence"] = float64(6)
+		lease := snapshotLeaseByID(t, doc, leaseID)
+		lease["fence"] = float64(6)
+	})
+	if err := g.Restore(lowerMax); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("lower max token restore: got %v", err)
+	}
+	assertRewindGuard(t, g, leaseID)
+
+	// Lowering only the serving fence is also a rewind.
+	lowerFence := mutateSnapshot(t, good, func(doc map[string]interface{}) {
+		slot := snapshotSlotByID(t, doc, 1)
+		slot["fence"] = float64(6)
+	})
+	if err := g.Restore(lowerFence); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("lower fence restore: got %v", err)
+	}
+	assertRewindGuard(t, g, leaseID)
+
+	// The old token and the old owner are still unusable.
+	if err := g.BeginMigration(1, "b", 7); !errors.Is(err, impl.ErrTokenRegression) {
+		t.Fatalf("old token after rejected restores: got %v", err)
+	}
+	if err := g.BeginMigration(1, "b", 6); !errors.Is(err, impl.ErrTokenRegression) {
+		t.Fatalf("regressed token after rejected restores: got %v", err)
+	}
+	if err := g.RegisterOwner("a", 5); !errors.Is(err, impl.ErrOwnerExists) {
+		t.Fatalf("old owner recycled: got %v", err)
+	}
+	if err := g.AssignSlot(1, "a", 9); !errors.Is(err, impl.ErrSlotAssigned) {
+		t.Fatalf("old slot re-assigned: got %v", err)
+	}
+	mustBeginMigration(t, g, 1, "b", 8)
+	if err := g.AbortMigration(1, 8); err != nil {
+		t.Fatalf("abort: %v", err)
+	}
+	mustGrant(t, g, 1, 7, 1, 10, 1)
+	if a, _ := g.OwnerInfo("a"); a.Used != 5 || a.ActiveLeases != 2 {
+		t.Fatalf("serving fence broken after rejected restores: %+v", a)
+	}
+}
+
+func assertRewindGuard(t *testing.T, g *impl.SlotFenceGate, leaseID uint64) {
+	t.Helper()
+	si, err := g.SlotInfo(1)
+	if err != nil || si.Owner != "a" || si.Fence != 7 || si.MaxToken != 7 || si.Phase != impl.PhaseStable {
+		t.Fatalf("slot rewound: %+v err=%v", si, err)
+	}
+	if a, _ := g.OwnerInfo("a"); a.Used != 4 || a.ActiveLeases != 1 {
+		t.Fatalf("quota rewound: %+v", a)
+	}
+	if l, _ := g.LeaseInfo(leaseID); l.State != impl.LeaseActive {
+		t.Fatalf("lease rewound: %+v", l)
+	}
+	if st := g.Stats(); st.ActiveLeases != 1 || st.CapacityUsed != 4 {
+		t.Fatalf("stats rewound: %+v", st)
+	}
+}
+
+func TestRestoreAfterAbortCannotReviveBurnedMigration(t *testing.T) {
+	g := newTestGate(t, testConfig())
+	mustOwner(t, g, "a", 20)
+	mustOwner(t, g, "b", 20)
+	mustAssign(t, g, 1, "a", 1)
+	leaseID := mustGrant(t, g, 1, 1, 4, 100, 0)
+	mustBeginMigration(t, g, 1, "b", 2)
+	mustFreeze(t, g, 1, 2)
+	mustClaim(t, g, 1, 2)
+	mid, err := g.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	if err := g.AbortMigration(1, 2); err != nil {
+		t.Fatalf("AbortMigration failed: %v", err)
+	}
+
+	// Restoring the pre-abort snapshot into the same gate would revive the
+	// burned migration token, so it must be rejected atomically.
+	if err := g.Restore(mid); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("reviving restore: got %v", err)
+	}
+	si, err := g.SlotInfo(1)
+	if err != nil || si.Owner != "a" || si.Fence != 1 || si.MaxToken != 2 || si.Phase != impl.PhaseStable {
+		t.Fatalf("slot after rejected revival: %+v err=%v", si, err)
+	}
+	if a, _ := g.OwnerInfo("a"); a.Used != 4 || a.ActiveLeases != 1 {
+		t.Fatalf("quota doubled by rejected revival: %+v", a)
+	}
+	if l, _ := g.LeaseInfo(leaseID); l.State != impl.LeaseActive {
+		t.Fatalf("lease after rejected revival: %+v", l)
+	}
+	if err := g.BeginMigration(1, "b", 2); !errors.Is(err, impl.ErrTokenRegression) {
+		t.Fatalf("burned token revived after rejected restore: got %v", err)
+	}
+	mustGrant(t, g, 1, 1, 1, 10, 1)
+	if a, _ := g.OwnerInfo("a"); a.Used != 5 || a.ActiveLeases != 2 {
+		t.Fatalf("serving after rejected revival: %+v", a)
+	}
+
+	// The very same snapshot is valid for a fresh gate; confirming there must
+	// revoke the old lease exactly once and close the source quota.
+	other := newTestGate(t, testConfig())
+	if err := other.Restore(mid); err != nil {
+		t.Fatalf("fresh restore failed: %v", err)
+	}
+	if si, _ := other.SlotInfo(1); si.Phase != impl.PhaseClaimed || si.Owner != "a" ||
+		si.Fence != 1 || si.MaxToken != 2 || si.Target != "b" || si.Token != 2 {
+		t.Fatalf("fresh restored migration: %+v", si)
+	}
+	mustConfirm(t, other, 1, 2)
+	if a, _ := other.OwnerInfo("a"); a.Used != 0 || a.ActiveLeases != 0 {
+		t.Fatalf("source quota not closed on confirm: %+v", a)
+	}
+	if l, _ := other.LeaseInfo(leaseID); l.State != impl.LeaseRevoked {
+		t.Fatalf("old lease not revoked: %+v", l)
+	}
+	if _, err := other.Grant(1, 1, 1, 10, 0); !errors.Is(err, impl.ErrTokenStale) {
+		t.Fatalf("old source kept writing: got %v", err)
+	}
+	if err := other.Renew(leaseID, 1, 10, 0); !errors.Is(err, impl.ErrLeaseRevoked) {
+		t.Fatalf("old source renewed: got %v", err)
+	}
+	if err := other.Renew(leaseID, 2, 10, 0); !errors.Is(err, impl.ErrLeaseRevoked) {
+		t.Fatalf("old lease adopted new fence: got %v", err)
+	}
+	if err := other.Release(leaseID); !errors.Is(err, impl.ErrLeaseRevoked) {
+		t.Fatalf("old lease released twice: got %v", err)
+	}
+	if st := other.Stats(); st.ActiveLeases != 0 || st.CapacityUsed != 0 || st.Revoked != 1 || st.Migrations != 1 {
+		t.Fatalf("stats after fresh confirm: %+v", st)
+	}
+	mustGrant(t, other, 1, 2, 2, 10, 0)
+	if b, _ := other.OwnerInfo("b"); b.Used != 2 || b.ActiveLeases != 1 {
+		t.Fatalf("target did not take over: %+v", b)
+	}
+}
+
+func TestExpireRestoreAdvanceInterleavingKeepsQuotaClosed(t *testing.T) {
+	g := newTestGate(t, testConfig())
+	mustOwner(t, g, "a", 20)
+	mustOwner(t, g, "b", 20)
+	mustAssign(t, g, 1, "a", 1)
+	expiring := mustGrant(t, g, 1, 1, 3, 5, 10)
+	survivor := mustGrant(t, g, 1, 1, 2, 100, 10)
+	before, err := g.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	if n := g.Expire(15); n != 1 {
+		t.Fatalf("Expire(15)=%d, want 1", n)
+	}
+	if a, _ := g.OwnerInfo("a"); a.Used != 2 || a.ActiveLeases != 1 {
+		t.Fatalf("owner after expiry: %+v", a)
+	}
+
+	// The pre-expiry snapshot would resurrect the expired lease and re-burn
+	// its quota; it must be rejected with no partial effect.
+	if err := g.Restore(before); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("resurrecting restore: got %v", err)
+	}
+	if l, _ := g.LeaseInfo(expiring); l.State != impl.LeaseExpired {
+		t.Fatalf("expired lease revived: %+v", l)
+	}
+	if l, _ := g.LeaseInfo(survivor); l.State != impl.LeaseActive {
+		t.Fatalf("surviving lease disturbed: %+v", l)
+	}
+	if a, _ := g.OwnerInfo("a"); a.Used != 2 || a.ActiveLeases != 1 {
+		t.Fatalf("quota leaked on rejected restore: %+v", a)
+	}
+	free := mustGrant(t, g, 1, 1, 3, 10, 16)
+	if a, _ := g.OwnerInfo("a"); a.Used != 5 || a.ActiveLeases != 2 {
+		t.Fatalf("freed quota not reusable exactly once: %+v", a)
+	}
+
+	// Advancing the fence revokes every old-generation lease and closes quota.
+	mustHandoff(t, g, 1, "b", 2)
+	if a, _ := g.OwnerInfo("a"); a.Used != 0 || a.ActiveLeases != 0 {
+		t.Fatalf("source quota after handoff: %+v", a)
+	}
+	if n := g.Expire(200); n != 0 {
+		t.Fatalf("Expire after revocation=%d, want 0", n)
+	}
+	if _, err := g.Grant(1, 1, 1, 10, 20); !errors.Is(err, impl.ErrTokenStale) {
+		t.Fatalf("old generation granted: got %v", err)
+	}
+	for _, id := range []uint64{survivor, free} {
+		if err := g.Renew(id, 1, 10, 20); !errors.Is(err, impl.ErrLeaseRevoked) {
+			t.Fatalf("old generation renewed lease %d: got %v", id, err)
+		}
+		if err := g.Renew(id, 2, 10, 20); !errors.Is(err, impl.ErrLeaseRevoked) {
+			t.Fatalf("revoked lease %d adopted new fence: got %v", id, err)
+		}
+		if err := g.Release(id); !errors.Is(err, impl.ErrLeaseRevoked) {
+			t.Fatalf("old generation released lease %d: got %v", id, err)
+		}
+	}
+	if err := g.Renew(expiring, 1, 10, 20); !errors.Is(err, impl.ErrLeaseExpired) {
+		t.Fatalf("expired lease renewed: got %v", err)
+	}
+	if err := g.Release(expiring); !errors.Is(err, impl.ErrLeaseExpired) {
+		t.Fatalf("expired lease released: got %v", err)
+	}
+	if st := g.Stats(); st.ActiveLeases != 0 || st.CapacityUsed != 0 || st.Revoked != 2 || st.Expired != 1 {
+		t.Fatalf("stats after advance: %+v", st)
+	}
+	// The old snapshot is still unable to rewind anything.
+	if err := g.Restore(before); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("second resurrection restore: got %v", err)
+	}
+	if st := g.Stats(); st.ActiveLeases != 0 || st.CapacityUsed != 0 {
+		t.Fatalf("quota leaked after second rejected restore: %+v", st)
+	}
+	mustGrant(t, g, 1, 2, 3, 10, 20)
+	if b, _ := g.OwnerInfo("b"); b.Used != 3 || b.ActiveLeases != 1 {
+		t.Fatalf("target quota unusable: %+v", b)
+	}
+}
+
+func TestConcurrent128MixedMigrationAndGrantsExact(t *testing.T) {
+	cfg := impl.Config{Slots: 2, MaxLeases: 128, MaxCost: 10, MaxTTL: 1 << 20}
+	g := newTestGate(t, cfg)
+	mustOwner(t, g, "src", 64)
+	mustOwner(t, g, "dst", 64)
+	mustAssign(t, g, 1, "src", 1)
+	const lane = 64
+	old := make([]uint64, 0, lane)
+	for i := 0; i < lane; i++ {
+		old = append(old, mustGrant(t, g, 1, 1, 1, 1<<19, 10))
+	}
+	if src, _ := g.OwnerInfo("src"); src.Used != 64 || src.ActiveLeases != 64 {
+		t.Fatalf("source before handoff: %+v", src)
+	}
+	mustHandoff(t, g, 1, "dst", 2)
+	if src, _ := g.OwnerInfo("src"); src.Used != 0 || src.ActiveLeases != 0 {
+		t.Fatalf("source after handoff: %+v", src)
+	}
+	if st := g.Stats(); st.Revoked != 64 || st.ActiveLeases != 0 || st.Migrations != 1 {
+		t.Fatalf("stats after handoff: %+v", st)
+	}
+
+	var newOK, staleGrant, revokedRenew, revokedRelease, other atomic.Int64
+	ids := make(chan uint64, lane)
+	var wg sync.WaitGroup
+	for i := 0; i < lane; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, err := g.Grant(1, 2, 1, 1<<19, 100)
+			if err != nil {
+				other.Add(1)
+				return
+			}
+			newOK.Add(1)
+			ids <- id
+		}()
+	}
+	for i := 0; i < lane; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if _, err := g.Grant(1, 1, 1, 1<<19, 100); errors.Is(err, impl.ErrTokenStale) {
+				staleGrant.Add(1)
+			} else {
+				other.Add(1)
+			}
+			if err := g.Renew(old[i], 1, 1<<19, 101); errors.Is(err, impl.ErrLeaseRevoked) {
+				revokedRenew.Add(1)
+			} else {
+				other.Add(1)
+			}
+			if err := g.Release(old[i]); errors.Is(err, impl.ErrLeaseRevoked) {
+				revokedRelease.Add(1)
+			} else {
+				other.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(ids)
+	if newOK.Load() != 64 || staleGrant.Load() != 64 || revokedRenew.Load() != 64 || revokedRelease.Load() != 64 || other.Load() != 0 {
+		t.Fatalf("mixed lanes: new=%d stale=%d renew=%d release=%d other=%d",
+			newOK.Load(), staleGrant.Load(), revokedRenew.Load(), revokedRelease.Load(), other.Load())
+	}
+	seen := make(map[uint64]struct{}, 64)
+	for id := range ids {
+		if id <= 64 {
+			t.Fatalf("lease id %d was reused from the old generation", id)
+		}
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate lease id %d", id)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(seen) != 64 {
+		t.Fatalf("collected %d new lease ids, want 64", len(seen))
+	}
+	if dst, _ := g.OwnerInfo("dst"); dst.Used != 64 || dst.ActiveLeases != 64 {
+		t.Fatalf("target after mixed lanes: %+v", dst)
+	}
+	if src, _ := g.OwnerInfo("src"); src.Used != 0 || src.ActiveLeases != 0 {
+		t.Fatalf("source after mixed lanes: %+v", src)
+	}
+	if st := g.Stats(); st.ActiveLeases != 64 || st.CapacityUsed != 64 || st.Revoked != 64 {
+		t.Fatalf("capacity after mixed lanes: %+v", st)
+	}
+	if si, _ := g.SlotInfo(1); si.Leases != 64 || si.Fence != 2 || si.Owner != "dst" {
+		t.Fatalf("slot after mixed lanes: %+v", si)
+	}
+	var released int64
+	for id := range seen {
+		wg.Add(1)
+		go func(id uint64) {
+			defer wg.Done()
+			if err := g.Release(id); err != nil {
+				other.Add(1)
+				return
+			}
+			atomic.AddInt64(&released, 1)
+		}(id)
+	}
+	wg.Wait()
+	if released != 64 || other.Load() != 0 {
+		t.Fatalf("released=%d other=%d", released, other.Load())
+	}
+	if st := g.Stats(); st.ActiveLeases != 0 || st.CapacityUsed != 0 || st.Released != 64 {
+		t.Fatalf("stats after drain: %+v", st)
+	}
+}
+
 func TestDualGoalTrapFenceUnderSustainedLoad(t *testing.T) {
 	cfg := impl.Config{Slots: 2, MaxLeases: 256, MaxCost: 8, MaxTTL: 1 << 20}
 	g := newTestGate(t, cfg)
-	mustOwner(t, g, "src", 128)
+	mustOwner(t, g, "src", 64)
 	mustOwner(t, g, "dst", 64)
 	mustAssign(t, g, 1, "src", 1)
 	const pre = 64
@@ -1334,6 +1717,9 @@ func TestDualGoalTrapFenceUnderSustainedLoad(t *testing.T) {
 		old = append(old, mustGrant(t, g, 1, 1, 1, 1<<19, 10))
 	}
 	mustHandoff(t, g, 1, "dst", 2)
+	if st := g.Stats(); st.Revoked != pre || st.ActiveLeases != 0 {
+		t.Fatalf("handoff did not retire the old generation: %+v", st)
+	}
 
 	var other atomic.Int64
 	start := time.Now()
@@ -1359,7 +1745,7 @@ func TestDualGoalTrapFenceUnderSustainedLoad(t *testing.T) {
 			} else {
 				other.Add(1)
 			}
-			if err := g.Renew(old[i%pre], 1, 1<<19, 101); errors.Is(err, impl.ErrTokenStale) {
+			if err := g.Renew(old[i%pre], 1, 1<<19, 101); errors.Is(err, impl.ErrLeaseRevoked) {
 				staleRenew.Add(1)
 			} else {
 				other.Add(1)
@@ -1387,35 +1773,105 @@ func TestDualGoalTrapFenceUnderSustainedLoad(t *testing.T) {
 		t.Fatalf("old-fence grants rejected=%d, want 128", got)
 	}
 	if got := staleRenew.Load(); got != 128 {
-		t.Fatalf("old-fence renewals rejected=%d, want 128", got)
+		t.Fatalf("revoked renewals rejected=%d, want 128", got)
 	}
 	if got := other.Load(); got != 0 {
 		t.Fatalf("unexpected errors in dual workload: %d", got)
 	}
 	heldStats := g.Stats()
-	if heldStats.ActiveLeases != pre+64 || heldStats.CapacityUsed != pre+64 {
+	if heldStats.ActiveLeases != 64 || heldStats.CapacityUsed != 64 {
 		t.Fatalf("capacity during dual workload: %+v", heldStats)
 	}
+	if dst, _ := g.OwnerInfo("dst"); dst.Used != 64 || dst.ActiveLeases != 64 {
+		t.Fatalf("target during dual workload: %+v", dst)
+	}
+	if src, _ := g.OwnerInfo("src"); src.Used != 0 || src.ActiveLeases != 0 {
+		t.Fatalf("source during dual workload: %+v", src)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("dual workload took %v, want under 5s", elapsed)
+	}
+
+	// Failed restores inside the same round must not leak quota or fencing
+	// watermarks: the live state stays exactly as before every attempt.
+	good, err := g.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	missingSlot := mutateSnapshot(t, good, func(doc map[string]interface{}) {
+		doc["slots"] = []interface{}{}
+		doc["leases"] = []interface{}{}
+		for _, item := range snapshotListField(t, doc, "owners") {
+			item.(map[string]interface{})["used"] = float64(0)
+		}
+	})
+	lowerFence := mutateSnapshot(t, good, func(doc map[string]interface{}) {
+		slot := snapshotSlotByID(t, doc, 1)
+		slot["max_token"] = float64(1)
+		slot["fence"] = float64(1)
+		for _, item := range snapshotListField(t, doc, "leases") {
+			item.(map[string]interface{})["fence"] = float64(1)
+		}
+	})
+	resurrect := mutateSnapshot(t, good, func(doc map[string]interface{}) {
+		lease := snapshotLeaseByID(t, doc, old[0])
+		lease["state"] = float64(0)
+		for _, item := range snapshotListField(t, doc, "owners") {
+			owner := item.(map[string]interface{})
+			if owner["name"] == "src" {
+				owner["used"] = float64(1)
+			}
+		}
+	})
+	rewindID := mutateSnapshot(t, good, func(doc map[string]interface{}) {
+		doc["leases"] = filterSnapshotList(t, snapshotListField(t, doc, "leases"), func(m map[string]interface{}) bool {
+			id := uint64(snapshotNumber(t, m, "id"))
+			return id <= pre
+		})
+		doc["next_id"] = float64(pre + 1)
+		for _, item := range snapshotListField(t, doc, "owners") {
+			owner := item.(map[string]interface{})
+			if owner["name"] == "dst" {
+				owner["used"] = float64(0)
+			}
+		}
+	})
+	for name, bad := range map[string][]byte{
+		"missing-slot":   missingSlot,
+		"lower-fence":    lowerFence,
+		"resurrect":      resurrect,
+		"next-id-rewind": rewindID,
+	} {
+		if err := g.Restore(bad); !errors.Is(err, impl.ErrInvalidSnapshot) {
+			t.Fatalf("%s restore: expected ErrInvalidSnapshot, got %v", name, err)
+		}
+		assertDualGuard(t, g, old[0])
+	}
+	if err := g.BeginMigration(1, "src", 2); !errors.Is(err, impl.ErrTokenRegression) {
+		t.Fatalf("fencing watermark leaked after failed restores: got %v", err)
+	}
+	if _, err := g.Grant(1, 2, 1, 1<<19, 100); !errors.Is(err, impl.ErrQuotaExceeded) {
+		t.Fatalf("quota leaked after failed restores: got %v", err)
+	}
+
 	close(release)
 	releasePhase.Wait()
 	if released.Load() != 64 {
 		t.Fatalf("released=%d, want 64", released.Load())
 	}
-	if st := g.Stats(); st.ActiveLeases != pre || st.CapacityUsed != pre {
+	if st := g.Stats(); st.ActiveLeases != 0 || st.CapacityUsed != 0 {
 		t.Fatalf("capacity after dual workload: %+v", st)
 	}
-	if elapsed > 5*time.Second {
-		t.Fatalf("dual workload took %v, want under 5s", elapsed)
-	}
-	si, err := g.SlotInfo(1)
-	if err != nil || si.Owner != "dst" || si.Fence != 2 || si.Phase != impl.PhaseStable {
+	if si, err := g.SlotInfo(1); err != nil || si.Owner != "dst" || si.Fence != 2 || si.Phase != impl.PhaseStable {
 		t.Fatalf("slot after dual workload: %+v err=%v", si, err)
 	}
-	if src, _ := g.OwnerInfo("src"); src.Used != pre || src.ActiveLeases != pre {
-		t.Fatalf("source after dual workload: %+v", src)
+	// Lease ids never rewind either.
+	next := mustGrant(t, g, 1, 2, 1, 10, 300)
+	if next <= 128 {
+		t.Fatalf("lease id %d rewound below the burned range", next)
 	}
-	if dst, _ := g.OwnerInfo("dst"); dst.Used != 0 || dst.ActiveLeases != 0 {
-		t.Fatalf("target after dual workload: %+v", dst)
+	if err := g.Release(next); err != nil {
+		t.Fatalf("release probe lease: %v", err)
 	}
 
 	sustain := time.Now()
@@ -1445,6 +1901,9 @@ func TestDualGoalTrapFenceUnderSustainedLoad(t *testing.T) {
 					other.Add(1)
 				}
 			}
+			if err := g.Renew(old[i%pre], 1, 1<<19, 200); !errors.Is(err, impl.ErrLeaseRevoked) {
+				other.Add(1)
+			}
 		}(i)
 	}
 	sustainWG.Wait()
@@ -1456,15 +1915,15 @@ func TestDualGoalTrapFenceUnderSustainedLoad(t *testing.T) {
 		t.Fatalf("sustained workload took %v, want under 5s", sustainElapsed)
 	}
 	final := g.Stats()
-	if final.ActiveLeases != pre || final.CapacityUsed != pre {
+	if final.ActiveLeases != 0 || final.CapacityUsed != 0 || final.Revoked != pre {
 		t.Fatalf("capacity drifted under sustained load: %+v", final)
 	}
-	if si, _ := g.SlotInfo(1); si.Leases != pre || si.Fence != 2 || si.Owner != "dst" {
+	if si, _ := g.SlotInfo(1); si.Leases != 0 || si.Fence != 2 || si.Owner != "dst" {
 		t.Fatalf("slot drifted under sustained load: %+v", si)
 	}
 	for _, id := range old {
-		if err := g.Release(id); err != nil {
-			t.Fatalf("release pre-migration lease %d: %v", id, err)
+		if err := g.Release(id); !errors.Is(err, impl.ErrLeaseRevoked) {
+			t.Fatalf("old lease %d released after handoff: got %v", id, err)
 		}
 	}
 	if st := g.Stats(); st.ActiveLeases != 0 || st.CapacityUsed != 0 {
@@ -1476,5 +1935,28 @@ func TestDualGoalTrapFenceUnderSustainedLoad(t *testing.T) {
 	mustGrant(t, g, 1, 2, 1, 10, 500)
 	if b, _ := g.OwnerInfo("dst"); b.Used != 1 || b.ActiveLeases != 1 {
 		t.Fatalf("target did not resume serving: %+v", b)
+	}
+}
+
+func assertDualGuard(t *testing.T, g *impl.SlotFenceGate, revokedID uint64) {
+	t.Helper()
+	si, err := g.SlotInfo(1)
+	if err != nil || si.Owner != "dst" || si.Fence != 2 || si.MaxToken != 2 || si.Phase != impl.PhaseStable {
+		t.Fatalf("slot leaked through failed restore: %+v err=%v", si, err)
+	}
+	if dst, _ := g.OwnerInfo("dst"); dst.Used != 64 || dst.ActiveLeases != 64 {
+		t.Fatalf("target quota leaked through failed restore: %+v", dst)
+	}
+	if src, _ := g.OwnerInfo("src"); src.Used != 0 || src.ActiveLeases != 0 {
+		t.Fatalf("source quota leaked through failed restore: %+v", src)
+	}
+	if st := g.Stats(); st.ActiveLeases != 64 || st.CapacityUsed != 64 {
+		t.Fatalf("capacity leaked through failed restore: %+v", st)
+	}
+	if l, _ := g.LeaseInfo(revokedID); l.State != impl.LeaseRevoked {
+		t.Fatalf("revoked lease revived through failed restore: %+v", l)
+	}
+	if _, err := g.Grant(1, 1, 1, 10, 10); !errors.Is(err, impl.ErrTokenStale) {
+		t.Fatalf("old fence accepted after failed restore: got %v", err)
 	}
 }

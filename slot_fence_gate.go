@@ -25,6 +25,7 @@ var (
 	ErrLeaseUnknown     = errors.New("lease is unknown")
 	ErrLeaseReleased    = errors.New("lease was already released")
 	ErrLeaseExpired     = errors.New("lease has expired")
+	ErrLeaseRevoked     = errors.New("lease was revoked by a fence advance")
 	ErrInvalidSnapshot  = errors.New("invalid snapshot")
 )
 
@@ -53,13 +54,15 @@ const (
 	PhaseClaimed
 )
 
-// LeaseState is the lifecycle state of one lease.
+// LeaseState is the lifecycle state of one lease. A lease never leaves a
+// terminal state: released, expired and revoked are final.
 type LeaseState int
 
 const (
 	LeaseActive LeaseState = iota
 	LeaseReleased
 	LeaseExpired
+	LeaseRevoked
 )
 
 // Stats is a point-in-time counter view. It is copied, never shared.
@@ -73,6 +76,7 @@ type Stats struct {
 	Renewals     uint64
 	Released     uint64
 	Expired      uint64
+	Revoked      uint64
 	Rejections   uint64
 	Migrations   uint64
 	Aborts       uint64
@@ -113,7 +117,10 @@ type LeaseInfo struct {
 // SlotFenceGate is a concurrent slot-migration fencing state machine. A slot
 // serves leases under one fencing token. A migration opens a strictly greater
 // token, freezes the source, lets the target claim and confirm, and only then
-// moves ownership. Aborting a migration keeps the burned token burned.
+// moves ownership. Confirming revokes every old-fence lease on the slot and
+// returns its quota exactly once. Aborting burns the migration token without
+// touching the leases. Restores are monotonic: they can never rewind a slot's
+// owner, fence, burned token, lease ids or terminal lease states.
 type SlotFenceGate struct{}
 
 // NewSlotFenceGate validates cfg and returns an empty gate.
