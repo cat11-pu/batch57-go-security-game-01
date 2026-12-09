@@ -49,8 +49,16 @@ func mustSnapshot(t *testing.T, c *impl.AuditChain) []byte {
 	return data
 }
 
+func mustHeadTail(t *testing.T, c *impl.AuditChain) (uint64, uint64) {
+	t.Helper()
+	head, _ := c.Head()
+	tail, _ := c.Tail()
+	return head, tail
+}
+
 type snapshotDoc struct {
 	Version    int                 `json:"version"`
+	Stream     string              `json:"stream"`
 	Config     impl.ChainConfig    `json:"config"`
 	AnchorSeq  uint64              `json:"anchor_seq"`
 	AnchorHash string              `json:"anchor_hash"`
@@ -485,21 +493,102 @@ func TestCompactAllKeepsHeadAnchorForNextAppend(t *testing.T) {
 	}
 }
 
-func TestAppendAfterAcceptsMatchingHeadAndGenesis(t *testing.T) {
+func TestRestoreRejectsMissingStreamTailAndWatermarkRegression(t *testing.T) {
 	c := newTestChain(t, testChainConfig())
-	r1, err := c.AppendAfter(0, impl.GenesisHash, []byte("one"))
-	if err != nil || r1.Seq != 1 {
-		t.Fatalf("append at genesis: %+v %v", r1, err)
+	mustAppend(t, c, []byte("1"))
+	mustAppend(t, c, []byte("2"))
+	mustAppend(t, c, []byte("3"))
+	early := mustSnapshot(t, c)
+	mustAppend(t, c, []byte("4"))
+	mustAppend(t, c, []byte("5"))
+	r6 := mustAppend(t, c, []byte("6"))
+	if n, err := c.Compact(4); err != nil || n != 4 {
+		t.Fatalf("Compact(4)=(%d,%v)", n, err)
 	}
-	r2, err := c.AppendAfter(1, r1.Hash, []byte("two"))
-	if err != nil || r2.Seq != 2 || r2.PrevHash != r1.Hash {
-		t.Fatalf("append after head: %+v %v", r2, err)
+	head, headHash := c.Head()
+	tail, tailHash := c.Tail()
+	if head != 6 || tail != 4 || headHash != r6.Hash {
+		t.Fatalf("setup head=%d tail=%d", head, tail)
 	}
-	if r2.Hash != impl.ComputeHash(2, r1.Hash, []byte("two")) {
-		t.Fatalf("append-after hash mismatch")
+	if used := c.Stats().Payload; used != 2 {
+		t.Fatalf("setup payload=%d", used)
+	}
+	if err := c.Restore(early); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("old same-stream snapshot: %v", err)
+	}
+	d := newTestChain(t, testChainConfig())
+	if err := d.Restore(early); err != nil {
+		t.Fatalf("fork base restore: %v", err)
+	}
+	if d.StreamID() != c.StreamID() {
+		t.Fatal("fork did not adopt the source stream")
+	}
+	for i := 0; i < 4; i++ {
+		mustAppend(t, d, []byte("d"))
+	}
+	dSnap := mustSnapshot(t, d)
+	if err := c.Restore(dSnap); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("higher-head lower-anchor snapshot: %v", err)
+	}
+	e := newTestChain(t, testChainConfig())
+	if err := e.Restore(early); err != nil {
+		t.Fatalf("second fork base restore: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		mustAppend(t, e, []byte("e"))
+	}
+	if n, err := e.Compact(5); err != nil || n != 5 {
+		t.Fatalf("fork compact=(%d,%v)", n, err)
+	}
+	eSnap := mustSnapshot(t, e)
+	if err := c.Restore(eSnap); !errors.Is(err, impl.ErrStaleRoot) {
+		t.Fatalf("snapshot missing the current tail: %v", err)
+	}
+	f := newTestChain(t, testChainConfig())
+	for i := 0; i < 8; i++ {
+		mustAppend(t, f, []byte("f"))
+	}
+	if f.StreamID() == c.StreamID() {
+		t.Fatal("foreign chain shares the stream id")
+	}
+	if err := c.Restore(mustSnapshot(t, f)); !errors.Is(err, impl.ErrStreamMismatch) {
+		t.Fatalf("foreign stream snapshot: %v", err)
+	}
+	doc := decodeSnapshot(t, early)
+	if _, err := c.AppendAfter(6, doc.HeadHash, []byte("x")); !errors.Is(err, impl.ErrStaleRoot) {
+		t.Fatalf("old root at current height: %v", err)
+	}
+	headAfter, hashAfter := c.Head()
+	tailAfter, tailHashAfter := c.Tail()
+	st := c.Stats()
+	if headAfter != 6 || hashAfter != headHash || tailAfter != 4 || tailHashAfter != tailHash ||
+		st.Payload != 2 || st.Records != 2 || st.HeadSeq != 6 || st.AnchorSeq != 4 {
+		t.Fatalf("state changed after rejections: head=(%d,%s) tail=(%d,%s) stats=%+v",
+			headAfter, hashAfter, tailAfter, tailHashAfter, st)
+	}
+	for seq := uint64(1); seq <= 4; seq++ {
+		if _, err := c.RecordAt(seq); !errors.Is(err, impl.ErrStaleSequence) {
+			t.Fatalf("compacted seq %d: %v", seq, err)
+		}
+	}
+	if _, err := c.AppendAfter(2, impl.GenesisHash, []byte("x")); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("old sequence re-append: %v", err)
+	}
+	if _, err := c.AppendAfter(4, tailHash, []byte("x")); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("old root re-append: %v", err)
+	}
+	next := mustAppend(t, c, []byte("7"))
+	if next.Seq != 7 || next.PrevHash != headHash {
+		t.Fatalf("append after rejections: %+v", next)
 	}
 	if err := c.Verify(); err != nil {
-		t.Fatalf("Verify: %v", err)
+		t.Fatalf("source Verify: %v", err)
+	}
+	if err := d.Verify(); err != nil {
+		t.Fatalf("fork Verify: %v", err)
+	}
+	if err := e.Verify(); err != nil {
+		t.Fatalf("second fork Verify: %v", err)
 	}
 }
 
@@ -540,32 +629,132 @@ func TestAppendAfterRejectsStaleRoot(t *testing.T) {
 	}
 }
 
-func TestRecordAtRejectsCompactedAndOutOfRange(t *testing.T) {
-	c := newTestChain(t, testChainConfig())
-	mustAppend(t, c, []byte("one"))
-	r2 := mustAppend(t, c, []byte("two"))
-	mustAppend(t, c, []byte("three"))
-	if n, err := c.Compact(1); err != nil || n != 1 {
-		t.Fatalf("Compact(1)=(%d,%v)", n, err)
+func TestInterleavedCompactRestoreAppendKeepsDedupAndQuota(t *testing.T) {
+	cfg := impl.ChainConfig{MaxRecords: 32, MaxPayload: 64, MaxEntry: 64, MaxBatch: 8}
+	c := newTestChain(t, cfg)
+	recs := make([]impl.Record, 0, 6)
+	for i := 0; i < 6; i++ {
+		recs = append(recs, mustAppend(t, c, []byte{byte('a' + i), byte('a' + i)}))
 	}
-	if _, err := c.RecordAt(1); !errors.Is(err, impl.ErrStaleSequence) {
-		t.Fatalf("compacted seq: %v", err)
+	if n, err := c.Compact(2); err != nil || n != 2 {
+		t.Fatalf("Compact(2)=(%d,%v)", n, err)
 	}
-	if _, err := c.RecordAt(0); !errors.Is(err, impl.ErrSequenceOutOfRange) {
-		t.Fatalf("seq zero: %v", err)
+	oldSnap := mustSnapshot(t, c)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	var okAppends, failedAppends int64
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := c.Append([]byte{'x', 'y'}); err != nil {
+				atomic.AddInt64(&failedAppends, 1)
+				errCh <- err
+			} else {
+				atomic.AddInt64(&okAppends, 1)
+			}
+		}()
 	}
-	if _, err := c.RecordAt(4); !errors.Is(err, impl.ErrSequenceOutOfRange) {
-		t.Fatalf("seq beyond head: %v", err)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 4; j++ {
+				_, err := c.Compact(4)
+				if err != nil && !errors.Is(err, impl.ErrStaleSequence) && !errors.Is(err, impl.ErrSequenceOutOfRange) {
+					errCh <- err
+					return
+				}
+			}
+		}()
 	}
-	rec, err := c.RecordAt(2)
-	if err != nil || rec.Hash != r2.Hash || string(rec.Payload) != "two" {
-		t.Fatalf("RecordAt(2)=%+v err=%v", rec, err)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 5; j++ {
+				data, err := c.Snapshot()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				err = c.Restore(data)
+				if err != nil && !errors.Is(err, impl.ErrStaleSequence) &&
+					!errors.Is(err, impl.ErrStaleRoot) && !errors.Is(err, impl.ErrStreamMismatch) {
+					errCh <- err
+					return
+				}
+			}
+		}()
 	}
-	rec.Payload[0] = 'X'
-	again, err := c.RecordAt(2)
-	if err != nil || string(again.Payload) != "two" {
-		t.Fatalf("RecordAt returned aliased payload: %+v err=%v", again, err)
+	close(start)
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("interleaved workload did not finish (possible deadlock)")
 	}
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("unexpected interleaved error: %v", err)
+	}
+	if failedAppends != 0 || okAppends != 8 {
+		t.Fatalf("append split: ok=%d failed=%d, want 8/0", okAppends, failedAppends)
+	}
+	if _, err := c.Compact(4); err != nil && !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("final Compact(4): %v", err)
+	}
+	head, headHash := c.Head()
+	tail, tailHash := c.Tail()
+	if head != 14 || tail != 4 {
+		t.Fatalf("head=%d tail=%d, want 14/4", head, tail)
+	}
+	st := c.Stats()
+	if st.Records != 10 || st.Payload != 20 || st.Appended != 14 || st.Compacted != 4 ||
+		st.HeadSeq != 14 || st.AnchorSeq != 4 {
+		t.Fatalf("final stats: %+v", st)
+	}
+	if err := c.Verify(); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	for seq := uint64(1); seq <= 4; seq++ {
+		if _, err := c.RecordAt(seq); !errors.Is(err, impl.ErrStaleSequence) {
+			t.Fatalf("compacted seq %d still visible: %v", seq, err)
+		}
+	}
+	if _, err := c.AppendAfter(2, recs[1].Hash, []byte("z")); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("compacted seq re-append: %v", err)
+	}
+	if _, err := c.AppendAfter(6, recs[5].Hash, []byte("z")); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("old head re-append: %v", err)
+	}
+	if _, err := c.AppendAfter(4, tailHash, []byte("z")); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("old root re-append: %v", err)
+	}
+	if err := c.Restore(oldSnap); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("pre-truncation snapshot: %v", err)
+	}
+	if headAfter, hashAfter := c.Head(); headAfter != 14 || hashAfter != headHash {
+		t.Fatalf("head changed after stale restore: (%d,%s)", headAfter, hashAfter)
+	}
+	if _, err := c.Compact(4); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("watermark moved backwards: %v", err)
+	}
+	if _, err := c.Append([]byte(strings.Repeat("q", 44))); err != nil {
+		t.Fatalf("append after failed restores leaked quota: %v", err)
+	}
+	if _, err := c.Append([]byte("r")); !errors.Is(err, impl.ErrQuotaExceeded) {
+		t.Fatalf("quota not exact after restore failures: %v", err)
+	}
+	assertRetainedChain(t, c)
 }
 
 func TestSnapshotRestoreRoundTripPreservesChain(t *testing.T) {
@@ -582,6 +771,9 @@ func TestSnapshotRestoreRoundTripPreservesChain(t *testing.T) {
 	other := newTestChain(t, testChainConfig())
 	if err := other.Restore(data); err != nil {
 		t.Fatalf("Restore failed: %v", err)
+	}
+	if other.StreamID() != c.StreamID() {
+		t.Fatal("restored chain did not adopt the source stream")
 	}
 	cHead, cHeadHash := c.Head()
 	oHead, oHeadHash := other.Head()
@@ -717,53 +909,109 @@ func TestRestoreRejectsAnchorAndQuotaInconsistency(t *testing.T) {
 	}
 }
 
-func TestRestoreRejectsStaleSnapshotSequence(t *testing.T) {
-	c := newTestChain(t, testChainConfig())
-	mustAppend(t, c, []byte("a"))
-	mustAppend(t, c, []byte("b"))
-	mustAppend(t, c, []byte("c"))
-	old := mustSnapshot(t, c)
-	mustAppend(t, c, []byte("d"))
-	mustAppend(t, c, []byte("e"))
-	if err := c.Restore(old); !errors.Is(err, impl.ErrStaleSequence) {
-		t.Fatalf("stale snapshot restore: %v", err)
+func TestRestoreFailureAtomicNoQuotaLeakOrHeadAdvance(t *testing.T) {
+	cfg := impl.ChainConfig{MaxRecords: 8, MaxPayload: 10, MaxEntry: 8, MaxBatch: 4}
+	c := newTestChain(t, cfg)
+	r1 := mustAppend(t, c, []byte("abcd"))
+	base := mustSnapshot(t, c)
+	baseHead, baseHeadHash := c.Head()
+	baseTail, baseTailHash := c.Tail()
+	assertBase := func(label string) {
+		t.Helper()
+		head, headHash := c.Head()
+		tail, tailHash := c.Tail()
+		st := c.Stats()
+		if head != baseHead || headHash != baseHeadHash || tail != baseTail || tailHash != baseTailHash ||
+			st.Payload != 4 || st.Records != 1 || st.HeadSeq != baseHead || st.AnchorSeq != baseTail {
+			t.Fatalf("%s changed state: head=(%d,%s) tail=(%d,%s) stats=%+v",
+				label, head, headHash, tail, tailHash, st)
+		}
+		rec, err := c.RecordAt(1)
+		if err != nil || rec.Hash != r1.Hash || string(rec.Payload) != "abcd" {
+			t.Fatalf("%s lost the record: %+v err=%v", label, rec, err)
+		}
+	}
+	badVersion := decodeSnapshot(t, base)
+	badVersion.Version = 99
+	badChain := decodeSnapshot(t, base)
+	badChain.Records[0].Payload = []byte("zzzz")
+	badStream := decodeSnapshot(t, base)
+	badStream.Stream = ""
+	foreign := newTestChain(t, cfg)
+	mustAppend(t, foreign, []byte("12345"))
+	cases := []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{"corrupt", []byte("{"), impl.ErrInvalidSnapshot},
+		{"version", encodeSnapshot(t, badVersion), impl.ErrInvalidSnapshot},
+		{"broken-chain", encodeSnapshot(t, badChain), impl.ErrChainBroken},
+		{"missing-stream", encodeSnapshot(t, badStream), impl.ErrInvalidSnapshot},
+		{"foreign-stream", mustSnapshot(t, foreign), impl.ErrStreamMismatch},
+	}
+	for _, tc := range cases {
+		if err := c.Restore(tc.data); !errors.Is(err, tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+		assertBase(tc.name)
+	}
+	mustAppend(t, c, []byte("ef"))
+	if err := c.Restore(base); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("stale snapshot after progress: %v", err)
 	}
 	head, _ := c.Head()
-	if head != 5 {
-		t.Fatalf("head rolled back to %d", head)
+	if head != 2 {
+		t.Fatalf("head advanced or rolled back to %d after failed restore", head)
 	}
-	if st := c.Stats(); st.Records != 5 || st.Payload != 5 {
-		t.Fatalf("state after stale restore: %+v", st)
+	if st := c.Stats(); st.Payload != 6 || st.Records != 2 {
+		t.Fatalf("state changed after stale failure: %+v", st)
 	}
-	rec := mustAppend(t, c, []byte("f"))
-	if rec.Seq != 6 {
-		t.Fatalf("append after stale restore seq=%d", rec.Seq)
+	mustAppend(t, c, []byte("ghij"))
+	if st := c.Stats(); st.Payload != 10 {
+		t.Fatalf("payload=%d after exact refill", st.Payload)
+	}
+	if _, err := c.Append([]byte("k")); !errors.Is(err, impl.ErrQuotaExceeded) {
+		t.Fatalf("failed restores leaked quota: %v", err)
+	}
+	if err := c.Verify(); err != nil {
+		t.Fatalf("Verify: %v", err)
 	}
 }
 
 func TestRestoreRejectsSameSequenceDifferentRoot(t *testing.T) {
 	a := newTestChain(t, testChainConfig())
 	mustAppend(t, a, []byte("aa"))
+	base := mustSnapshot(t, a)
 	aRec := mustAppend(t, a, []byte("bb"))
 	b := newTestChain(t, testChainConfig())
-	mustAppend(t, b, []byte("cc"))
-	bRec := mustAppend(t, b, []byte("dd"))
-	bSnap := mustSnapshot(t, b)
+	if err := b.Restore(base); err != nil {
+		t.Fatalf("fork base restore: %v", err)
+	}
+	if b.StreamID() != a.StreamID() {
+		t.Fatal("fork did not adopt the source stream")
+	}
+	bRec := mustAppend(t, b, []byte("cc"))
 	if aRec.Hash == bRec.Hash {
 		t.Fatal("test setup produced identical roots")
 	}
+	bSnap := mustSnapshot(t, b)
 	if err := a.Restore(bSnap); !errors.Is(err, impl.ErrStaleRoot) {
-		t.Fatalf("same height foreign root: %v", err)
+		t.Fatalf("same height divergent root: %v", err)
 	}
 	rec, err := a.RecordAt(1)
 	if err != nil || string(rec.Payload) != "aa" {
 		t.Fatalf("chain a changed after root rejection: %+v err=%v", rec, err)
 	}
-	if head, hash := a.Head(); head != 2 || hash != aRec.Hash {
+	head, hash := a.Head()
+	if head != 2 || hash != aRec.Hash {
 		t.Fatalf("chain a head changed: (%d,%s)", head, hash)
 	}
 	if rec := mustAppend(t, a, []byte("ee")); rec.Seq != 3 {
 		t.Fatalf("chain a cannot continue: %+v", rec)
+	}
+	if err := a.Verify(); err != nil {
+		t.Fatalf("chain a Verify: %v", err)
 	}
 }
 
@@ -847,38 +1095,41 @@ func TestConcurrentAppend128ExactQuota(t *testing.T) {
 	assertRetainedChain(t, c)
 }
 
-func TestConcurrentMixedAppendCompactSnapshot(t *testing.T) {
-	cfg := impl.ChainConfig{MaxRecords: 128, MaxPayload: 1 << 16, MaxEntry: 64, MaxBatch: 8}
+func TestConcurrent128AppendCompactRestoreExactCaps(t *testing.T) {
+	cfg := impl.ChainConfig{MaxRecords: 128, MaxPayload: 128, MaxEntry: 64, MaxBatch: 8}
 	c := newTestChain(t, cfg)
-	peer := newTestChain(t, cfg)
-	var wg sync.WaitGroup
-	errCh := make(chan error, 128)
-	for w := 0; w < 4; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for i := 0; i < 60; i++ {
-				payload := []byte{byte(w), byte(i)}
-				if _, err := c.Append(payload); err != nil {
-					if !errors.Is(err, impl.ErrQuotaExceeded) && !errors.Is(err, impl.ErrCapacityExceeded) {
-						errCh <- err
-						return
-					}
-				}
-			}
-		}(w)
+	mustAppend(t, c, []byte("seed"))
+	if n, err := c.Compact(1); err != nil || n != 1 {
+		t.Fatalf("seed Compact(1)=(%d,%v)", n, err)
 	}
-	for w := 0; w < 2; w++ {
+	if head, tail := mustHeadTail(t, c); head != 1 || tail != 1 {
+		t.Fatalf("post-truncate head=%d tail=%d", head, tail)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	var ok, rejected, other int64
+	for i := 0; i < 128; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			if _, err := c.Append([]byte{byte(i)}); err == nil {
+				atomic.AddInt64(&ok, 1)
+			} else if errors.Is(err, impl.ErrQuotaExceeded) || errors.Is(err, impl.ErrCapacityExceeded) {
+				atomic.AddInt64(&rejected, 1)
+			} else {
+				atomic.AddInt64(&other, 1)
+			}
+		}(i)
+	}
+	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < 50; i++ {
-				head, _ := c.Head()
-				tail, _ := c.Tail()
-				if head <= tail {
-					continue
-				}
-				_, err := c.Compact(tail + (head-tail)/2)
+			<-start
+			for j := 0; j < 3; j++ {
+				_, err := c.Compact(1)
 				if err != nil && !errors.Is(err, impl.ErrStaleSequence) && !errors.Is(err, impl.ErrSequenceOutOfRange) {
 					errCh <- err
 					return
@@ -886,24 +1137,27 @@ func TestConcurrentMixedAppendCompactSnapshot(t *testing.T) {
 			}
 		}()
 	}
-	for w := 0; w < 2; w++ {
+	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < 20; i++ {
+			<-start
+			for j := 0; j < 4; j++ {
 				data, err := c.Snapshot()
 				if err != nil {
 					errCh <- err
 					return
 				}
-				if err := peer.Restore(data); err != nil &&
-					!errors.Is(err, impl.ErrStaleSequence) && !errors.Is(err, impl.ErrStaleRoot) {
+				err = c.Restore(data)
+				if err != nil && !errors.Is(err, impl.ErrStaleSequence) &&
+					!errors.Is(err, impl.ErrStaleRoot) && !errors.Is(err, impl.ErrStreamMismatch) {
 					errCh <- err
 					return
 				}
 			}
 		}()
 	}
+	close(start)
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -912,41 +1166,70 @@ func TestConcurrentMixedAppendCompactSnapshot(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(30 * time.Second):
-		t.Fatal("mixed workload did not finish (possible deadlock)")
+		t.Fatal("128-way mixed workload did not finish (possible deadlock)")
 	}
 	close(errCh)
 	for err := range errCh {
-		t.Fatalf("unexpected concurrent error: %v", err)
+		t.Fatalf("unexpected mixed error: %v", err)
+	}
+	if other != 0 {
+		t.Fatalf("unexpected append errors: %d", other)
+	}
+	if ok != 128 || rejected != 0 {
+		t.Fatalf("append split: ok=%d rejected=%d, want 128/0", ok, rejected)
+	}
+	st := c.Stats()
+	if st.HeadSeq != 129 || st.AnchorSeq != 1 || st.Records != 128 ||
+		st.Payload != 128 || st.Appended != 129 || st.Compacted != 1 {
+		t.Fatalf("final stats not exact: %+v", st)
+	}
+	if st.Records != cfg.MaxRecords || st.Payload != cfg.MaxPayload {
+		t.Fatalf("caps not exactly hit: records=%d payload=%d", st.Records, st.Payload)
 	}
 	assertRetainedChain(t, c)
-	st := c.Stats()
-	if st.Payload < 0 || st.Payload > cfg.MaxPayload {
-		t.Fatalf("payload out of bounds: %+v", st)
+	for seq := uint64(2); seq <= 129; seq++ {
+		rec, err := c.RecordAt(seq)
+		if err != nil {
+			t.Fatalf("dense RecordAt(%d): %v", seq, err)
+		}
+		if rec.Seq != seq {
+			t.Fatalf("sequence density broken at %d", seq)
+		}
 	}
-	if st.Records > cfg.MaxRecords {
-		t.Fatalf("records exceed capacity: %+v", st)
+	if _, err := c.Append([]byte("x")); err == nil {
+		t.Fatal("append succeeded beyond exact caps")
 	}
 	final := newTestChain(t, cfg)
 	if err := final.Restore(mustSnapshot(t, c)); err != nil {
-		t.Fatalf("final snapshot restore: %v", err)
+		t.Fatalf("final restore: %v", err)
+	}
+	if final.StreamID() != c.StreamID() {
+		t.Fatal("final restore did not adopt the stream")
 	}
 	if err := final.Verify(); err != nil {
-		t.Fatalf("final restored Verify: %v", err)
-	}
-	if err := peer.Verify(); err != nil {
-		t.Fatalf("peer Verify: %v", err)
+		t.Fatalf("final Verify: %v", err)
 	}
 }
 
 func TestTrapCorrectnessAndQuotaUnderStaleRootStorm(t *testing.T) {
 	cfg := impl.ChainConfig{MaxRecords: 125, MaxPayload: 128, MaxEntry: 8, MaxBatch: 8}
 	c := newTestChain(t, cfg)
-	mustAppend(t, c, []byte("seed"))
+	seed := mustAppend(t, c, []byte("seed"))
+	initialSnap := mustSnapshot(t, c)
 	if _, err := c.AppendAfter(1, impl.GenesisHash, []byte("x")); !errors.Is(err, impl.ErrStaleRoot) {
 		t.Fatalf("preflight stale root: %v", err)
 	}
+	foreign := newTestChain(t, testChainConfig())
+	for i := 0; i < 10; i++ {
+		mustAppend(t, foreign, []byte("f"))
+	}
+	foreignSnap := mustSnapshot(t, foreign)
+	tampered := decodeSnapshot(t, initialSnap)
+	tampered.Records[0].Payload = []byte("zzzz")
+	brokenSnap := encodeSnapshot(t, tampered)
 	wrongRoot := strings.Repeat("ab", 32)
 	var legitOK, legitQuota, legitOther, staleOK, staleRejected, staleOther int64
+	var restoreOK, restoreRejected, restoreOther int64
 	var wg sync.WaitGroup
 	for i := 0; i < 200; i++ {
 		wg.Add(1)
@@ -981,9 +1264,28 @@ func TestTrapCorrectnessAndQuotaUnderStaleRootStorm(t *testing.T) {
 			}
 		}(i)
 	}
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			data := foreignSnap
+			var want error = impl.ErrStreamMismatch
+			if i%2 == 1 {
+				data = brokenSnap
+				want = impl.ErrChainBroken
+			}
+			if err := c.Restore(data); err == nil {
+				atomic.AddInt64(&restoreOK, 1)
+			} else if errors.Is(err, want) {
+				atomic.AddInt64(&restoreRejected, 1)
+			} else {
+				atomic.AddInt64(&restoreOther, 1)
+			}
+		}(i)
+	}
 	wg.Wait()
-	if legitOther != 0 || staleOther != 0 {
-		t.Fatalf("unexpected errors: legitOther=%d staleOther=%d", legitOther, staleOther)
+	if legitOther != 0 || staleOther != 0 || restoreOther != 0 {
+		t.Fatalf("unexpected errors: legit=%d stale=%d restore=%d", legitOther, staleOther, restoreOther)
 	}
 	if legitOK != 124 || legitQuota != 76 {
 		t.Fatalf("quota split: ok=%d rejected=%d, want 124/76", legitOK, legitQuota)
@@ -991,13 +1293,35 @@ func TestTrapCorrectnessAndQuotaUnderStaleRootStorm(t *testing.T) {
 	if staleOK != 0 || staleRejected != 64 {
 		t.Fatalf("stale storm: accepted=%d rejected=%d, want 0/64", staleOK, staleRejected)
 	}
-	head, _ := c.Head()
+	if restoreOK != 0 || restoreRejected != 64 {
+		t.Fatalf("restore storm: accepted=%d rejected=%d, want 0/64", restoreOK, restoreRejected)
+	}
+	head, headHash := c.Head()
+	tail, tailHash := c.Tail()
 	st := c.Stats()
 	if head != 125 || st.Records != 125 || st.Payload != 128 || st.Appended != 125 {
 		t.Fatalf("final head=%d stats=%+v", head, st)
 	}
+	if tail != 0 || tailHash != impl.GenesisHash || st.AnchorSeq != 0 || st.Restored != 0 {
+		t.Fatalf("root watermark leaked: tail=(%d,%s) stats=%+v", tail, tailHash, st)
+	}
+	if err := c.Restore(initialSnap); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("old snapshot after progress: %v", err)
+	}
+	if headAfter, hashAfter := c.Head(); headAfter != 125 || hashAfter != headHash {
+		t.Fatalf("head changed after stale restore: (%d,%s)", headAfter, hashAfter)
+	}
+	if _, err := c.AppendAfter(1, seed.Hash, []byte("x")); !errors.Is(err, impl.ErrStaleSequence) {
+		t.Fatalf("old sequence re-append after storm: %v", err)
+	}
+	if _, err := c.AppendAfter(125, seed.Hash, []byte("x")); !errors.Is(err, impl.ErrStaleRoot) {
+		t.Fatalf("old root at current height: %v", err)
+	}
 	if _, err := c.Append([]byte("w")); err == nil {
 		t.Fatal("append succeeded after both caps were exhausted")
+	}
+	if st := c.Stats(); st.Payload != 128 || st.Records != 125 || st.AnchorSeq != 0 {
+		t.Fatalf("failed restores leaked quota or watermark: %+v", st)
 	}
 	assertRetainedChain(t, c)
 }

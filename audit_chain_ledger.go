@@ -18,6 +18,7 @@ var (
 	ErrStaleRoot          = errors.New("chain root is stale or mismatched")
 	ErrChainBroken        = errors.New("hash chain is broken")
 	ErrInvalidSnapshot    = errors.New("invalid snapshot")
+	ErrStreamMismatch     = errors.New("snapshot belongs to another stream")
 )
 
 var errNotImplemented = errors.New("not implemented")
@@ -61,6 +62,11 @@ type AuditChain struct{}
 // NewChain validates cfg and returns an empty chain anchored at the genesis hash.
 func NewChain(cfg ChainConfig) (*AuditChain, error) {
 	return nil, errNotImplemented
+}
+
+// StreamID returns the identity of the stream this chain belongs to.
+func (c *AuditChain) StreamID() string {
+	return ""
 }
 
 // Append appends one payload and returns the created record.
