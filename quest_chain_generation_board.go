@@ -244,6 +244,10 @@ func (b *QuestBoard) CompleteQuest(runID uint64, questName string) (int64, error
 		return 0, ErrRunUnknown
 	}
 	c := b.chains[r.chain]
+	if r.generation != c.generation {
+		b.stats.Rejected++
+		return 0, ErrGenerationStale
+	}
 	if !r.active {
 		b.stats.Rejected++
 		return 0, ErrRunClosed
@@ -376,6 +380,14 @@ func (b *QuestBoard) RunInfo(id uint64) (RunInfo, error) {
 
 // Snapshot serializes the whole board deterministically.
 func (b *QuestBoard) Snapshot() ([]byte, error) {
+	snap := b.buildSnapshot()
+	return json.Marshal(snap)
+}
+
+// buildSnapshot takes a consistent read view and returns a detached value:
+// every slice inside snap is freshly allocated, so JSON encoding can run
+// without holding the board lock and cannot block settlement writers.
+func (b *QuestBoard) buildSnapshot() snapshotState {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	snap := snapshotState{
@@ -428,7 +440,7 @@ func (b *QuestBoard) Snapshot() ([]byte, error) {
 			Completed:  completed,
 		})
 	}
-	return json.Marshal(snap)
+	return snap
 }
 
 // Restore validates a snapshot into temporary state and swaps the whole board
