@@ -131,9 +131,15 @@ func TestAcquireOverQuotaRejectedWithoutStateChange(t *testing.T) {
 func TestReleaseFreesQuotaOnce(t *testing.T) {
 	g := newTestGuard(t, testConfig())
 	mustTenant(t, g, "a", 10)
-	id := mustAcquire(t, g, "a", 0, 10, 5, 0)
+	if err := g.Release(999); !errors.Is(err, impl.ErrLeaseUnknown) {
+		t.Fatalf("unknown lease: got %v", err)
+	}
+	id := mustAcquire(t, g, "a", 0, 5, 5, 0)
 	if err := g.Release(id); err != nil {
 		t.Fatalf("Release failed: %v", err)
+	}
+	if err := g.Release(id); !errors.Is(err, impl.ErrLeaseReleased) {
+		t.Fatalf("second release: got %v", err)
 	}
 	info, _ := g.TenantInfo("a")
 	if info.Used != 0 || info.ActiveLeases != 0 {
@@ -142,25 +148,6 @@ func TestReleaseFreesQuotaOnce(t *testing.T) {
 	mustAcquire(t, g, "a", 0, 10, 5, 0)
 	if g.Stats().Released != 1 {
 		t.Fatalf("released counter=%d", g.Stats().Released)
-	}
-}
-
-func TestReleaseUnknownAndDoubleRelease(t *testing.T) {
-	g := newTestGuard(t, testConfig())
-	mustTenant(t, g, "a", 10)
-	if err := g.Release(999); !errors.Is(err, impl.ErrLeaseUnknown) {
-		t.Fatalf("unknown lease: got %v", err)
-	}
-	id := mustAcquire(t, g, "a", 0, 5, 5, 0)
-	if err := g.Release(id); err != nil {
-		t.Fatalf("first release: %v", err)
-	}
-	if err := g.Release(id); !errors.Is(err, impl.ErrLeaseReleased) {
-		t.Fatalf("second release: got %v", err)
-	}
-	info, _ := g.TenantInfo("a")
-	if info.Used != 0 {
-		t.Fatalf("used=%d after double release", info.Used)
 	}
 }
 
@@ -290,25 +277,12 @@ func TestExpireReleasesOnlyDueLeases(t *testing.T) {
 	if n := g.Expire(15); n != 1 {
 		t.Fatalf("Expire(15)=%d, want 1", n)
 	}
+	if n := g.Expire(15); n != 0 {
+		t.Fatalf("second Expire(15)=%d, want 0", n)
+	}
 	info, _ := g.TenantInfo("a")
 	if info.Used != 3 || info.ActiveLeases != 1 {
 		t.Fatalf("tenant info after expire: %+v", info)
-	}
-}
-
-func TestExpireIsIdempotent(t *testing.T) {
-	g := newTestGuard(t, testConfig())
-	mustTenant(t, g, "a", 10)
-	mustAcquire(t, g, "a", 0, 4, 5, 0)
-	if n := g.Expire(5); n != 1 {
-		t.Fatalf("first expire=%d", n)
-	}
-	if n := g.Expire(5); n != 0 {
-		t.Fatalf("second expire=%d", n)
-	}
-	info, _ := g.TenantInfo("a")
-	if info.Used != 0 {
-		t.Fatalf("used=%d after idempotent expire", info.Used)
 	}
 }
 
@@ -646,5 +620,59 @@ func TestSnapshotDuringConcurrentMutationIsConsistent(t *testing.T) {
 	info, _ := g.TenantInfo("a")
 	if info.Quota != 256 || info.Used < 0 || info.Used > info.Quota {
 		t.Fatalf("final tenant info: %+v", info)
+	}
+}
+
+func TestClockRollbackRejectedAcrossMutations(t *testing.T) {
+	g := newTestGuard(t, testConfig())
+	mustTenant(t, g, "a", 10)
+	id := mustAcquire(t, g, "a", 0, 2, 10, 100)
+	if _, err := g.Acquire("a", 0, 1, 5, 99); !errors.Is(err, impl.ErrClockRegression) {
+		t.Fatalf("acquire with rolled back clock: got %v", err)
+	}
+	if err := g.Renew(id, 0, 5, 99); !errors.Is(err, impl.ErrClockRegression) {
+		t.Fatalf("renew with rolled back clock: got %v", err)
+	}
+	info, _ := g.TenantInfo("a")
+	if info.Used != 2 {
+		t.Fatalf("state changed after clock regression: %+v", info)
+	}
+	mustAcquire(t, g, "a", 0, 1, 5, 100)
+	data, err := g.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	other := newTestGuard(t, testConfig())
+	if err := other.Restore(data); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+	if _, err := other.Acquire("a", 0, 1, 5, 99); !errors.Is(err, impl.ErrClockRegression) {
+		t.Fatalf("restored clock accepted rollback: got %v", err)
+	}
+}
+
+func TestConcurrentAcquire256ExactQuota(t *testing.T) {
+	g := newTestGuard(t, testConfig())
+	mustTenant(t, g, "a", 256)
+	var ok, bad int64
+	var wg sync.WaitGroup
+	for i := 0; i < 256; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := g.Acquire("a", 0, 1, 100, 1); err == nil {
+				atomic.AddInt64(&ok, 1)
+			} else {
+				atomic.AddInt64(&bad, 1)
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != 256 || bad != 0 {
+		t.Fatalf("ok=%d bad=%d, want 256/0", ok, bad)
+	}
+	info, _ := g.TenantInfo("a")
+	if info.Used != 256 || info.ActiveLeases != 256 {
+		t.Fatalf("tenant info: %+v", info)
 	}
 }
