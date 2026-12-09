@@ -18,6 +18,7 @@ var (
 	ErrEventUnknown      = errors.New("event is unknown")
 	ErrEventTruncated    = errors.New("event was truncated")
 	ErrSnapshotRootReuse = errors.New("snapshot root is stale or reused")
+	ErrSnapshotRollback  = errors.New("snapshot would roll back the log")
 	ErrStaleCutoff       = errors.New("truncation cutoff does not advance")
 	ErrInvalidSnapshot   = errors.New("invalid snapshot")
 )
@@ -151,8 +152,10 @@ func (l *Log) Snapshot() ([]byte, error) {
 }
 
 // Restore validates a snapshot into fresh state and swaps it in only after
-// every check passed. The snapshot root frontier may only advance: a root that
-// is equal to or below the live frontier is stale and rejected.
+// every check passed. The snapshot frontier may only advance: an equal or
+// lower root is stale, and a snapshot that drops a live stream, regresses a
+// stream's sequence, truncation watermark or root, forgets a live dedupe key
+// or lowers the global position is rejected without touching the log.
 func (l *Log) Restore(data []byte) error {
 	return errNotImplemented
 }

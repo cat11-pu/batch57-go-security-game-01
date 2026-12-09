@@ -191,7 +191,7 @@ func TestRegisterStreamValidationAndCapacity(t *testing.T) {
 	assertStats(t, l, impl.Stats{Streams: 2, Rejected: 6})
 }
 
-func TestAppendRejectsUnknownStream(t *testing.T) {
+func TestAppendRejectsUnknownStreamBlankKeyAndBadAmount(t *testing.T) {
 	l := newTestLog(t, testConfig())
 	rec, err := l.Append("ghost", 1, "k", 1)
 	if !errors.Is(err, impl.ErrStreamUnknown) {
@@ -200,11 +200,6 @@ func TestAppendRejectsUnknownStream(t *testing.T) {
 	if rec.Position != 0 || rec.Seq != 0 || rec.Balance != 0 {
 		t.Fatalf("rejection leaked a receipt: %+v", rec)
 	}
-	assertStats(t, l, impl.Stats{Rejected: 1})
-}
-
-func TestAppendRejectsBlankKeySequenceZeroAndBadAmount(t *testing.T) {
-	l := newTestLog(t, testConfig())
 	mustStream(t, l, "a", 100)
 	cases := []struct {
 		seq    uint64
@@ -223,11 +218,11 @@ func TestAppendRejectsBlankKeySequenceZeroAndBadAmount(t *testing.T) {
 		}
 	}
 	assertProjection(t, l, "a", 0, 0, 0)
-	rec := mustAppend(t, l, "a", 1, "k", 1)
+	rec = mustAppend(t, l, "a", 1, "k", 1)
 	if rec.Position != 1 {
 		t.Fatalf("position=%d, want 1", rec.Position)
 	}
-	assertStats(t, l, impl.Stats{Streams: 1, Entries: 1, LastPosition: 1, Accepted: 1, Rejected: 5})
+	assertStats(t, l, impl.Stats{Streams: 1, Entries: 1, LastPosition: 1, Accepted: 1, Rejected: 6})
 }
 
 func TestAppendFirstEventReceiptAndProjection(t *testing.T) {
@@ -405,7 +400,7 @@ func TestAppendEntryCapRejectedThenTruncateFrees(t *testing.T) {
 	})
 }
 
-func TestProjectionUnknownStreamAndFreshStream(t *testing.T) {
+func TestEventLookupRetainedUnknownAndTruncated(t *testing.T) {
 	l := newTestLog(t, testConfig())
 	if _, err := l.Projection("ghost"); !errors.Is(err, impl.ErrStreamUnknown) {
 		t.Fatalf("unknown projection: %v", err)
@@ -413,24 +408,15 @@ func TestProjectionUnknownStreamAndFreshStream(t *testing.T) {
 	if _, err := l.StreamInfo("ghost"); !errors.Is(err, impl.ErrStreamUnknown) {
 		t.Fatalf("unknown stream info: %v", err)
 	}
-	mustStream(t, l, "a", 7)
-	p, err := l.Projection("a")
-	if err != nil || p != (impl.Projection{Stream: "a"}) {
-		t.Fatalf("fresh projection: %+v err=%v", p, err)
-	}
+	mustStream(t, l, "a", 10)
+	assertProjection(t, l, "a", 0, 0, 0)
 	info, err := l.StreamInfo("a")
 	if err != nil {
 		t.Fatalf("StreamInfo failed: %v", err)
 	}
-	want := impl.StreamInfo{Name: "a", Quota: 7}
-	if info != want {
-		t.Fatalf("fresh stream info: got %+v, want %+v", info, want)
+	if info != (impl.StreamInfo{Name: "a", Quota: 10}) {
+		t.Fatalf("fresh stream info: %+v", info)
 	}
-}
-
-func TestEventLookupRetainedUnknownAndTruncated(t *testing.T) {
-	l := newTestLog(t, testConfig())
-	mustStream(t, l, "a", 10)
 	if _, err := l.Event("a", 1); !errors.Is(err, impl.ErrEventUnknown) {
 		t.Fatalf("empty stream event: %v", err)
 	}
@@ -646,7 +632,7 @@ func TestSnapshotRestoreRoundTrip(t *testing.T) {
 	}
 }
 
-func TestRestoreRejectsCorruptSnapshotAtomically(t *testing.T) {
+func TestRestoreRejectsCorruptAndVersionAtomically(t *testing.T) {
 	l := newTestLog(t, testConfig())
 	mustStream(t, l, "a", 10)
 	id := mustAppend(t, l, "a", 1, "k1", 3)
@@ -665,20 +651,6 @@ func TestRestoreRejectsCorruptSnapshotAtomically(t *testing.T) {
 			t.Fatalf("case %d: expected ErrInvalidSnapshot, got %v", i, err)
 		}
 	}
-	assertStats(t, l, before)
-	assertProjection(t, l, "a", 3, 1, 1)
-	ev, err := l.Event("a", 1)
-	if err != nil || ev.Position != id.Position {
-		t.Fatalf("live event changed: %+v err=%v", ev, err)
-	}
-}
-
-func TestRestoreRejectsVersionMismatchAtomically(t *testing.T) {
-	l := newTestLog(t, testConfig())
-	mustStream(t, l, "a", 10)
-	mustAppend(t, l, "a", 1, "k1", 4)
-	before := l.Stats()
-	data := mustSnapshot(t, l)
 	for _, version := range []float64{0, 2, 99} {
 		bad := mutateSnapshot(t, data, func(raw map[string]interface{}) {
 			raw["version"] = version
@@ -688,10 +660,14 @@ func TestRestoreRejectsVersionMismatchAtomically(t *testing.T) {
 		}
 	}
 	assertStats(t, l, before)
-	assertProjection(t, l, "a", 4, 1, 1)
+	assertProjection(t, l, "a", 3, 1, 1)
+	ev, err := l.Event("a", 1)
+	if err != nil || ev.Position != id.Position {
+		t.Fatalf("live event changed: %+v err=%v", ev, err)
+	}
 	other := newTestLog(t, testConfig())
 	mustRestore(t, other, data)
-	assertProjection(t, other, "a", 4, 1, 1)
+	assertProjection(t, other, "a", 3, 1, 1)
 }
 
 func TestRestoreRejectsBalanceInconsistencyAtomically(t *testing.T) {
@@ -731,14 +707,19 @@ func TestRestoreRejectsBalanceInconsistencyAtomically(t *testing.T) {
 	mustRestore(t, newTestLog(t, testConfig()), data)
 }
 
-func TestRestoreRejectsKeyIndexMismatchAtomically(t *testing.T) {
-	l := newTestLog(t, testConfig())
+func TestRestoreRejectsIndexAndCapacityAtomically(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxStreams = 4
+	cfg.MaxEntries = 8
+	cfg.MaxQuota = 50
+	cfg.MaxAmount = 10
+	l := newTestLog(t, cfg)
 	mustStream(t, l, "a", 10)
-	mustStream(t, l, "b", 10)
-	mustAppend(t, l, "a", 1, "a1", 1)
-	mustAppend(t, l, "a", 2, "a2", 1)
+	mustStream(t, l, "b", 20)
+	mustAppend(t, l, "a", 1, "a1", 2)
+	mustAppend(t, l, "a", 2, "a2", 3)
 	mustAppend(t, l, "a", 3, "a3", 1)
-	mustAppend(t, l, "b", 1, "b1", 1)
+	mustAppend(t, l, "b", 1, "b1", 4)
 	if _, err := l.Truncate("a", 2, 1); err != nil {
 		t.Fatalf("Truncate failed: %v", err)
 	}
@@ -753,12 +734,22 @@ func TestRestoreRejectsKeyIndexMismatchAtomically(t *testing.T) {
 			raw["keys"] = append(keys, keys[0])
 		}),
 		mutateSnapshot(t, data, func(raw map[string]interface{}) {
-			keys := objectList(t, raw, "keys")
-			keys[0].(map[string]interface{})["seq"] = float64(99)
+			objectList(t, raw, "keys")[0].(map[string]interface{})["seq"] = float64(99)
 		}),
 		mutateSnapshot(t, data, func(raw map[string]interface{}) {
-			events := objectList(t, raw, "events")
-			events[0].(map[string]interface{})["key"] = "ghost"
+			objectList(t, raw, "events")[0].(map[string]interface{})["key"] = "ghost"
+		}),
+		mutateSnapshot(t, data, func(raw map[string]interface{}) {
+			configObject(t, raw)["max_entries"] = float64(2)
+		}),
+		mutateSnapshot(t, data, func(raw map[string]interface{}) {
+			configObject(t, raw)["max_streams"] = float64(1)
+		}),
+		mutateSnapshot(t, data, func(raw map[string]interface{}) {
+			configObject(t, raw)["max_amount"] = float64(2)
+		}),
+		mutateSnapshot(t, data, func(raw map[string]interface{}) {
+			configObject(t, raw)["max_quota"] = float64(5)
 		}),
 	}
 	for i, candidate := range cases {
@@ -767,8 +758,9 @@ func TestRestoreRejectsKeyIndexMismatchAtomically(t *testing.T) {
 		}
 		assertStats(t, l, before)
 	}
-	assertProjection(t, l, "a", 3, 3, 2)
-	mustRestore(t, newTestLog(t, testConfig()), data)
+	assertProjection(t, l, "a", 6, 3, 2)
+	assertProjection(t, l, "b", 4, 1, 1)
+	mustRestore(t, newTestLog(t, cfg), data)
 }
 
 func TestRestoreRejectsStaleRootAtomically(t *testing.T) {
@@ -812,42 +804,278 @@ func TestRestoreRejectsStaleRootAtomically(t *testing.T) {
 	}
 }
 
-func TestRestoreRejectsCapacityOverflowAtomically(t *testing.T) {
-	cfg := testConfig()
-	cfg.MaxStreams = 4
-	cfg.MaxEntries = 8
-	cfg.MaxQuota = 50
-	cfg.MaxAmount = 10
-	l := newTestLog(t, cfg)
+func TestRestoreRejectsMissingStreamRollback(t *testing.T) {
+	l := newTestLog(t, testConfig())
 	mustStream(t, l, "a", 10)
-	mustStream(t, l, "b", 20)
-	mustAppend(t, l, "a", 1, "a1", 2)
-	mustAppend(t, l, "a", 2, "a2", 3)
-	mustAppend(t, l, "b", 1, "b1", 4)
+	mustStream(t, l, "b", 10)
+	mustAppend(t, l, "a", 1, "a1", 1)
+	mustAppend(t, l, "a", 2, "a2", 1)
+	mustAppend(t, l, "a", 3, "a3", 1)
+	mustAppend(t, l, "b", 1, "b1", 1)
+	mustAppend(t, l, "b", 2, "b2", 1)
+	if _, err := l.Truncate("a", 5, 2); err != nil {
+		t.Fatalf("Truncate failed: %v", err)
+	}
 	before := l.Stats()
 	data := mustSnapshot(t, l)
-	cases := [][]byte{
+
+	// Structurally valid snapshot that drops the live stream b entirely while
+	// claiming a higher root and a lower global position.
+	missingStream := mutateSnapshot(t, data, func(raw map[string]interface{}) {
+		kept := []interface{}{}
+		for _, item := range objectList(t, raw, "streams") {
+			obj := item.(map[string]interface{})
+			if obj["name"] != "a" {
+				continue
+			}
+			obj["root"] = float64(6)
+			obj["through"] = float64(3)
+			obj["base"] = float64(3)
+			obj["balance"] = float64(3)
+			kept = append(kept, obj)
+		}
+		raw["streams"] = kept
+		raw["events"] = []interface{}{}
+		keys := []interface{}{}
+		for _, item := range objectList(t, raw, "keys") {
+			obj := item.(map[string]interface{})
+			if obj["stream"] == "a" {
+				keys = append(keys, obj)
+			}
+		}
+		raw["keys"] = keys
+		raw["next_position"] = float64(4)
+		raw["max_root"] = float64(6)
+		counters := raw["counters"].(map[string]interface{})
+		counters["accepted"] = float64(3)
+		counters["truncations"] = float64(2)
+	})
+	if err := l.Restore(missingStream); !errors.Is(err, impl.ErrSnapshotRollback) {
+		t.Fatalf("missing stream: expected ErrSnapshotRollback, got %v", err)
+	}
+
+	// Structurally valid snapshot with every stream present but b regressed by
+	// one event and the global position moved backwards.
+	regressed := mutateSnapshot(t, data, func(raw map[string]interface{}) {
+		events := []interface{}{}
+		for _, item := range objectList(t, raw, "events") {
+			obj := item.(map[string]interface{})
+			if obj["stream"] == "b" && obj["seq"].(float64) == 2 {
+				continue
+			}
+			events = append(events, obj)
+		}
+		raw["events"] = events
+		keys := []interface{}{}
+		for _, item := range objectList(t, raw, "keys") {
+			obj := item.(map[string]interface{})
+			if obj["stream"] == "b" && obj["key"] == "b2" {
+				continue
+			}
+			keys = append(keys, obj)
+		}
+		raw["keys"] = keys
+		b := findEntry(t, objectList(t, raw, "streams"), "name", "b")
+		b["last_seq"] = float64(1)
+		b["balance"] = float64(1)
+		a := findEntry(t, objectList(t, raw, "streams"), "name", "a")
+		a["root"] = float64(6)
+		raw["max_root"] = float64(6)
+		raw["next_position"] = float64(5)
+		raw["counters"].(map[string]interface{})["accepted"] = float64(4)
+	})
+	if err := l.Restore(regressed); !errors.Is(err, impl.ErrSnapshotRollback) {
+		t.Fatalf("regressed stream: expected ErrSnapshotRollback, got %v", err)
+	}
+
+	assertStats(t, l, before)
+	assertProjection(t, l, "a", 3, 3, 1)
+	assertProjection(t, l, "b", 2, 2, 2)
+	if _, err := l.Append("b", 3, "b1", 1); !errors.Is(err, impl.ErrDuplicateEvent) {
+		t.Fatalf("old key replay after rejected restore: %v", err)
+	}
+	rec := mustAppend(t, l, "b", 3, "b3", 1)
+	if rec.Position != 6 || rec.Balance != 3 {
+		t.Fatalf("global position after rejected restores: %+v", rec)
+	}
+	if _, err := l.Truncate("b", 6, 1); err != nil {
+		t.Fatalf("rejected restore advanced the root watermark: %v", err)
+	}
+	ia, _ := l.StreamInfo("a")
+	if ia.Through != 2 || ia.Root != 5 || ia.Balance != 3 {
+		t.Fatalf("stream a changed: %+v", ia)
+	}
+	assertStats(t, l, impl.Stats{
+		Streams: 2, Entries: 3, LastPosition: 6, Accepted: 6, Rejected: 1,
+		Duplicates: 1, Truncations: 2, MaxRoot: 6,
+	})
+}
+
+func TestRestoreFailureDoesNotAdvanceSequenceOrLeakEntries(t *testing.T) {
+	l := newTestLog(t, testConfig())
+	mustStream(t, l, "a", 10)
+	mustAppend(t, l, "a", 1, "k1", 1)
+	mustAppend(t, l, "a", 2, "k2", 1)
+	before := l.Stats()
+	data := mustSnapshot(t, l)
+	bad := [][]byte{
+		[]byte("{"),
 		mutateSnapshot(t, data, func(raw map[string]interface{}) {
-			configObject(t, raw)["max_entries"] = float64(2)
+			raw["version"] = float64(2)
 		}),
 		mutateSnapshot(t, data, func(raw map[string]interface{}) {
-			configObject(t, raw)["max_streams"] = float64(1)
+			findEntry(t, objectList(t, raw, "streams"), "name", "a")["balance"] = float64(3)
 		}),
 		mutateSnapshot(t, data, func(raw map[string]interface{}) {
-			configObject(t, raw)["max_amount"] = float64(2)
+			raw["keys"] = objectList(t, raw, "keys")[1:]
 		}),
 		mutateSnapshot(t, data, func(raw map[string]interface{}) {
-			configObject(t, raw)["max_quota"] = float64(5)
+			configObject(t, raw)["max_entries"] = float64(1)
 		}),
 	}
-	for i, candidate := range cases {
+	for i, candidate := range bad {
 		if err := l.Restore(candidate); !errors.Is(err, impl.ErrInvalidSnapshot) {
 			t.Fatalf("case %d: expected ErrInvalidSnapshot, got %v", i, err)
 		}
 		assertStats(t, l, before)
 	}
-	assertProjection(t, l, "a", 5, 2, 2)
-	mustRestore(t, newTestLog(t, cfg), data)
+	rec := mustAppend(t, l, "a", 3, "k3", 1)
+	if rec.Position != 3 || rec.Balance != 3 {
+		t.Fatalf("failed restore consumed a position: %+v", rec)
+	}
+	if _, err := l.Truncate("a", 7, 1); err != nil {
+		t.Fatalf("Truncate failed: %v", err)
+	}
+	if err := l.Restore(data); !errors.Is(err, impl.ErrSnapshotRootReuse) {
+		t.Fatalf("failed restore must not rewind the root frontier: %v", err)
+	}
+	assertProjection(t, l, "a", 3, 3, 2)
+	if _, err := l.Truncate("a", 8, 2); err != nil {
+		t.Fatalf("failed restore advanced the root frontier: %v", err)
+	}
+	rec = mustAppend(t, l, "a", 4, "k4", 1)
+	if rec.Position != 4 || rec.Balance != 4 {
+		t.Fatalf("sequence or entries leaked after restore failures: %+v", rec)
+	}
+	assertStats(t, l, impl.Stats{
+		Streams: 1, Entries: 2, LastPosition: 4, Accepted: 4,
+		Truncations: 2, MaxRoot: 8,
+	})
+}
+
+func TestTruncateRestoreInterleavedDedupeAndQuota(t *testing.T) {
+	l := newTestLog(t, testConfig())
+	mustStream(t, l, "a", 100)
+	for seq := uint64(1); seq <= 4; seq++ {
+		mustAppend(t, l, "a", seq, fmt.Sprintf("k-%d", seq), 1)
+	}
+	if _, err := l.Truncate("a", 1, 2); err != nil {
+		t.Fatalf("first truncate: %v", err)
+	}
+	first := mustSnapshot(t, l)
+	mustAppend(t, l, "a", 5, "k-5", 1)
+	if _, err := l.Truncate("a", 2, 4); err != nil {
+		t.Fatalf("second truncate: %v", err)
+	}
+	if err := l.Restore(first); !errors.Is(err, impl.ErrSnapshotRootReuse) {
+		t.Fatalf("older snapshot after truncation: %v", err)
+	}
+	assertProjection(t, l, "a", 5, 5, 1)
+	if _, err := l.Append("a", 6, "k-1", 1); !errors.Is(err, impl.ErrDuplicateEvent) {
+		t.Fatalf("dedupe index lost across rejected restore: %v", err)
+	}
+	mustAppend(t, l, "a", 6, "k-6", 1)
+	second := mustSnapshot(t, l)
+
+	var wg sync.WaitGroup
+	var appendOK, appendStale, restored, other int64
+	for i := 0; i < 32; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := l.Append("a", 7, fmt.Sprintf("race-%d", i), 1); err == nil {
+				atomic.AddInt64(&appendOK, 1)
+			} else if errors.Is(err, impl.ErrOutOfOrder) {
+				atomic.AddInt64(&appendStale, 1)
+			} else {
+				atomic.AddInt64(&other, 1)
+			}
+		}()
+	}
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := l.Restore(second)
+			if err == nil {
+				atomic.AddInt64(&restored, 1)
+			} else if !errors.Is(err, impl.ErrSnapshotRootReuse) {
+				atomic.AddInt64(&other, 1)
+			}
+		}()
+	}
+	wg.Wait()
+	if appendOK != 1 || appendStale != 31 || restored != 0 || other != 0 {
+		t.Fatalf("append/restore race: ok=%d stale=%d restored=%d other=%d", appendOK, appendStale, restored, other)
+	}
+	assertProjection(t, l, "a", 7, 7, 3)
+	if _, err := l.Truncate("a", 3, 6); err != nil {
+		t.Fatalf("third truncate: %v", err)
+	}
+	third := mustSnapshot(t, l)
+	if err := l.Restore(third); !errors.Is(err, impl.ErrSnapshotRootReuse) {
+		t.Fatalf("same-root restore on the live log: %v", err)
+	}
+	assertProjection(t, l, "a", 7, 7, 1)
+	if _, err := l.Append("a", 8, "k-1", 1); !errors.Is(err, impl.ErrDuplicateEvent) {
+		t.Fatalf("dedupe index lost after truncation: %v", err)
+	}
+
+	otherLog := newTestLog(t, testConfig())
+	mustRestore(t, otherLog, third)
+	p, err := otherLog.Projection("a")
+	if err != nil {
+		t.Fatalf("restored projection: %v", err)
+	}
+	want := impl.Projection{Stream: "a", Balance: 7, LastSeq: 7, Applied: 7, Entries: 1, Through: 6, Root: 3}
+	if p != want {
+		t.Fatalf("restored projection: got %+v, want %+v", p, want)
+	}
+	if _, err := otherLog.Append("a", 8, "k-1", 1); !errors.Is(err, impl.ErrDuplicateEvent) {
+		t.Fatalf("dropped key replay after restore: %v", err)
+	}
+	if _, err := otherLog.Append("a", 8, "k-5", 1); !errors.Is(err, impl.ErrDuplicateEvent) {
+		t.Fatalf("dropped key replay after restore: %v", err)
+	}
+	var raceWg sync.WaitGroup
+	var ok, stale, wrong int64
+	for i := 0; i < 64; i++ {
+		i := i
+		raceWg.Add(1)
+		go func() {
+			defer raceWg.Done()
+			if _, err := otherLog.Append("a", 8, fmt.Sprintf("post-%d", i), 1); err == nil {
+				atomic.AddInt64(&ok, 1)
+			} else if errors.Is(err, impl.ErrOutOfOrder) {
+				atomic.AddInt64(&stale, 1)
+			} else {
+				atomic.AddInt64(&wrong, 1)
+			}
+		}()
+	}
+	raceWg.Wait()
+	if ok != 1 || stale != 63 || wrong != 0 {
+		t.Fatalf("restored append race: ok=%d stale=%d wrong=%d", ok, stale, wrong)
+	}
+	if err := otherLog.Restore(third); !errors.Is(err, impl.ErrSnapshotRootReuse) {
+		t.Fatalf("reused root after concurrent append: %v", err)
+	}
+	assertProjection(t, otherLog, "a", 8, 8, 2)
+	assertStats(t, otherLog, impl.Stats{
+		Streams: 1, Entries: 2, LastPosition: 8, Accepted: 8, Rejected: 97,
+		Duplicates: 3, OutOfOrder: 94, Truncations: 3, MaxRoot: 3,
+	})
 }
 
 func TestConcurrentStreams64GlobalPositionDense(t *testing.T) {
@@ -950,6 +1178,121 @@ func TestConcurrentSingleCell128OneWinner(t *testing.T) {
 	})
 }
 
+func TestConcurrentMixed128AppendTruncateRestore(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxEntries = 64
+	cfg.MaxQuota = 200
+	l := newTestLog(t, cfg)
+	mustStream(t, l, "m", 200)
+	for seq := uint64(1); seq <= 32; seq++ {
+		mustAppend(t, l, "m", seq, fmt.Sprintf("k-%d", seq), 1)
+	}
+	if _, err := l.Truncate("m", 40, 16); err != nil {
+		t.Fatalf("initial truncate: %v", err)
+	}
+	snap := mustSnapshot(t, l)
+
+	var wg sync.WaitGroup
+	var appendOK, appendStale, appendOther int64
+	var truncOK, truncReuse, truncOther int64
+	var restoreOK, restoreReuse, restoreOther int64
+	positions := make(chan uint64, 1)
+	for i := 0; i < 64; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec, err := l.Append("m", 33, fmt.Sprintf("a-%d", i), 1)
+			switch {
+			case err == nil:
+				atomic.AddInt64(&appendOK, 1)
+				positions <- rec.Position
+			case errors.Is(err, impl.ErrOutOfOrder):
+				atomic.AddInt64(&appendStale, 1)
+			default:
+				atomic.AddInt64(&appendOther, 1)
+			}
+		}()
+	}
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := l.Truncate("m", 41, 24)
+			switch {
+			case err == nil:
+				atomic.AddInt64(&truncOK, 1)
+			case errors.Is(err, impl.ErrSnapshotRootReuse):
+				atomic.AddInt64(&truncReuse, 1)
+			default:
+				atomic.AddInt64(&truncOther, 1)
+			}
+		}()
+	}
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := l.Restore(snap)
+			switch {
+			case err == nil:
+				atomic.AddInt64(&restoreOK, 1)
+			case errors.Is(err, impl.ErrSnapshotRootReuse):
+				atomic.AddInt64(&restoreReuse, 1)
+			default:
+				atomic.AddInt64(&restoreOther, 1)
+			}
+		}()
+	}
+	wg.Wait()
+	close(positions)
+	if appendOK != 1 || appendStale != 63 || appendOther != 0 {
+		t.Fatalf("append split: ok=%d stale=%d other=%d", appendOK, appendStale, appendOther)
+	}
+	if truncOK != 1 || truncReuse != 31 || truncOther != 0 {
+		t.Fatalf("truncate split: ok=%d reuse=%d other=%d", truncOK, truncReuse, truncOther)
+	}
+	if restoreOK != 0 || restoreReuse != 32 || restoreOther != 0 {
+		t.Fatalf("restore split: ok=%d reuse=%d other=%d", restoreOK, restoreReuse, restoreOther)
+	}
+	var got []uint64
+	for pos := range positions {
+		got = append(got, pos)
+	}
+	if len(got) != 1 || got[0] != 33 {
+		t.Fatalf("accepted positions=%v, want [33]", got)
+	}
+	assertProjection(t, l, "m", 33, 33, 9)
+	if _, err := l.Event("m", 24); !errors.Is(err, impl.ErrEventTruncated) {
+		t.Fatalf("event at the watermark: %v", err)
+	}
+	if _, err := l.Event("m", 25); err != nil {
+		t.Fatalf("event above the watermark: %v", err)
+	}
+	for seq := uint64(34); seq <= 88; seq++ {
+		mustAppend(t, l, "m", seq, fmt.Sprintf("f-%d", seq), 1)
+	}
+	assertProjection(t, l, "m", 88, 88, 64)
+	if _, err := l.Append("m", 89, "cap", 1); !errors.Is(err, impl.ErrCapacityExceeded) {
+		t.Fatalf("entry ceiling: %v", err)
+	}
+	if _, err := l.Truncate("m", 42, 60); err != nil {
+		t.Fatalf("fifth truncate: %v", err)
+	}
+	rec := mustAppend(t, l, "m", 89, "post", 1)
+	if rec.Position != 89 || rec.Balance != 89 {
+		t.Fatalf("post append: %+v", rec)
+	}
+	if _, err := l.Append("m", 90, "k-1", 1); !errors.Is(err, impl.ErrDuplicateEvent) {
+		t.Fatalf("dropped key replay: %v", err)
+	}
+	assertProjection(t, l, "m", 89, 89, 29)
+	assertStats(t, l, impl.Stats{
+		Streams: 1, Entries: 29, LastPosition: 89, Accepted: 89, Rejected: 96,
+		Duplicates: 1, OutOfOrder: 63, Truncations: 3, MaxRoot: 42,
+	})
+}
+
 func TestDualGoalTrapSequenceAndDedupeUnder128Way(t *testing.T) {
 	cfg := impl.Config{MaxStreams: 2, MaxEntries: 64, MaxQuota: 1000, MaxAmount: 10}
 	l := newTestLog(t, cfg)
@@ -1048,6 +1391,7 @@ func TestDualGoalTrapSequenceAndDedupeUnder128Way(t *testing.T) {
 	if _, err := l.Append("s", 65, "cap-65", 1); !errors.Is(err, impl.ErrCapacityExceeded) {
 		t.Fatalf("entry ceiling not enforced: %v", err)
 	}
+	stale := mustSnapshot(t, l)
 	tr, err := l.Truncate("s", 9, 32)
 	if err != nil || tr.Dropped != 32 || tr.Entries != 32 {
 		t.Fatalf("truncate: %+v err=%v", tr, err)
@@ -1056,15 +1400,34 @@ func TestDualGoalTrapSequenceAndDedupeUnder128Way(t *testing.T) {
 	if rec.Position != 65 || rec.Balance != 65 {
 		t.Fatalf("post append: %+v", rec)
 	}
-	if _, err := l.Append("s", 66, "k-1", 1); !errors.Is(err, impl.ErrDuplicateEvent) {
+
+	if err := l.Restore(stale); !errors.Is(err, impl.ErrSnapshotRootReuse) {
+		t.Fatalf("stale snapshot after truncation: %v", err)
+	}
+	corrupt := mutateSnapshot(t, stale, func(raw map[string]interface{}) {
+		stream := findEntry(t, objectList(t, raw, "streams"), "name", "s")
+		stream["balance"] = float64(65)
+	})
+	if err := l.Restore(corrupt); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("corrupt snapshot: %v", err)
+	}
+	leaked := l.Stats()
+	if leaked.Entries != 33 || leaked.LastPosition != 65 || leaked.MaxRoot != 9 {
+		t.Fatalf("failed restores leaked state: %+v", leaked)
+	}
+	rec = mustAppend(t, l, "s", 66, "post-66", 1)
+	if rec.Position != 66 || rec.Balance != 66 {
+		t.Fatalf("failed restores advanced the sequence: %+v", rec)
+	}
+	if _, err := l.Append("s", 67, "k-1", 1); !errors.Is(err, impl.ErrDuplicateEvent) {
 		t.Fatalf("delayed replay of dropped key: %v", err)
 	}
 	final, _ := l.Projection("s")
-	if final.Balance != 65 || final.LastSeq != 65 || final.Entries != 33 || final.Applied != 65 {
+	if final.Balance != 66 || final.LastSeq != 66 || final.Entries != 34 || final.Applied != 66 {
 		t.Fatalf("final projection: %+v", final)
 	}
 	assertStats(t, l, impl.Stats{
-		Streams: 1, Entries: 33, LastPosition: 65, Accepted: 65,
+		Streams: 1, Entries: 34, LastPosition: 66, Accepted: 66,
 		Rejected: 257, Duplicates: 129, OutOfOrder: 127,
 		Truncations: 1, MaxRoot: 9,
 	})
