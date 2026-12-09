@@ -325,6 +325,15 @@ func TestTakeRefillCappedAtBurstAndHugeElapsed(t *testing.T) {
 	if !d.Allowed || d.Remaining != 2 {
 		t.Fatalf("full bucket with huge elapsed: %+v", d)
 	}
+	dry := mustOpen(t, l, "dry", 2, 0, 5)
+	mustTake(t, l, dry, 2, 5)
+	d = mustTake(t, l, dry, 1, ^uint64(0))
+	if d.Allowed || d.RetryAfter != impl.RetryNever || d.Remaining != 0 {
+		t.Fatalf("zero-rate bucket refilled on huge elapsed: %+v", d)
+	}
+	if info := mustInfo(t, l, dry); info.TokensMilli != 0 {
+		t.Fatalf("zero-rate bucket tokens=%d, want 0", info.TokensMilli)
+	}
 }
 
 func TestTakeRejectsMalformedRequests(t *testing.T) {
@@ -351,25 +360,87 @@ func TestTakeRejectsMalformedRequests(t *testing.T) {
 	}
 }
 
-func TestTakeZeroRateNeverRefills(t *testing.T) {
+func TestRestoreMissingBucketKeepsGenerationAndRejectsOldHandle(t *testing.T) {
+	src := newLimiter(t, testConfig())
+	mustOpen(t, src, "other", 5, 0, 0)
+	missing, err := src.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot without k: %v", err)
+	}
+	low := newLimiter(t, testConfig())
+	mustOpen(t, low, "k", 10, 0, 0)
+	lowerGen, err := low.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot with lower generation: %v", err)
+	}
 	l := newLimiter(t, testConfig())
-	h := mustOpen(t, l, "k", 2, 0, 0)
-	mustTake(t, l, h, 2, 0)
-	for i := 0; i < 2; i++ {
-		d := mustTake(t, l, h, 1, 1000)
-		if d.Allowed || d.RetryAfter != impl.RetryNever || d.Remaining != 0 {
-			t.Fatalf("zero-rate throttle %d: %+v", i, d)
-		}
+	first := mustOpen(t, l, "k", 10, 0, 0)
+	if err := l.Close(first); err != nil {
+		t.Fatalf("close first incarnation: %v", err)
 	}
-	if info := mustInfo(t, l, h); info.TokensMilli != 0 || info.LastRefill != 1000 {
-		t.Fatalf("zero-rate info: %+v", info)
+	cur := mustOpen(t, l, "k", 10, 0, 5)
+	if cur.Generation != 2 {
+		t.Fatalf("generation=%d, want 2", cur.Generation)
 	}
-	report := l.Compact(100000)
-	if report.Evicted != 0 || report.Remaining != 1 {
-		t.Fatalf("zero-rate bucket wrongly trimmed: %+v", report)
+	mustTake(t, l, cur, 3, 5)
+	before := l.Stats()
+	beforeInfo := mustInfo(t, l, cur)
+	if l.Epoch() != 1 {
+		t.Fatalf("epoch moved before restore: %d", l.Epoch())
 	}
-	if got := l.Stats().Throttled; got != 2 {
-		t.Fatalf("throttled=%d, want 2", got)
+	if err := l.Restore(missing); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("snapshot missing live key: got %v", err)
+	}
+	if l.Stats() != before || mustInfo(t, l, cur) != beforeInfo || l.Epoch() != 1 {
+		t.Fatal("missing-key restore changed live state")
+	}
+	if err := l.Restore(lowerGen); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("snapshot lowering generation: got %v", err)
+	}
+	if l.Stats() != before || mustInfo(t, l, cur) != beforeInfo || l.Epoch() != 1 {
+		t.Fatal("lower-generation restore changed live state")
+	}
+	if _, err := l.Take(first, 1, 5); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old handle still consumes after rejected restores: %v", err)
+	}
+	if d := mustTake(t, l, cur, 7, 5); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("live handle capacity wrong after rejected restores: %+v", d)
+	}
+	if d := mustTake(t, l, cur, 1, 5); d.Allowed || d.RetryAfter != impl.RetryNever {
+		t.Fatalf("capacity leaked after rejected restores: %+v", d)
+	}
+	if err := l.Refund(cur, 7); err != nil {
+		t.Fatalf("refund: %v", err)
+	}
+	own, err := l.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot of live state: %v", err)
+	}
+	if err := l.Restore(own); err != nil {
+		t.Fatalf("self restore: %v", err)
+	}
+	if got := l.Epoch(); got != 2 {
+		t.Fatalf("epoch=%d after self restore, want 2", got)
+	}
+	if _, err := l.Take(cur, 1, 5); !errors.Is(err, impl.ErrEpochStale) {
+		t.Fatalf("pre-restore handle survived: %v", err)
+	}
+	reborn, err := l.Lookup("k")
+	if err != nil || reborn.Generation != 2 || reborn.Epoch != 2 {
+		t.Fatalf("generation lowered by self restore: %+v err=%v", reborn, err)
+	}
+	if d := mustTake(t, l, reborn, 2, 5); !d.Allowed || d.Remaining != 5000/1000 {
+		t.Fatalf("self restore changed capacity: %+v", d)
+	}
+	if err := l.Close(reborn); err != nil {
+		t.Fatalf("close after restore: %v", err)
+	}
+	third := mustOpen(t, l, "k", 10, 0, 6)
+	if third.Generation != 3 {
+		t.Fatalf("generation=%d after restore and reopen, want 3", third.Generation)
+	}
+	if _, err := l.Take(reborn, 1, 6); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("generation reused after restore: %v", err)
 	}
 }
 
@@ -400,26 +471,132 @@ func TestRefundCapsAtBurstAndRejectsInvalid(t *testing.T) {
 	}
 }
 
-func TestRefundRejectsStaleHandleAfterReconfigure(t *testing.T) {
-	l := newLimiter(t, testConfig())
-	h := mustOpen(t, l, "k", 10, 100, 0)
-	mustTake(t, l, h, 2, 0)
-	fresh, err := l.Reconfigure(h, 10, 100)
+func TestEvictionRestoreInterleavingNoResurrectionOrDoubleCount(t *testing.T) {
+	cfg := testConfig()
+	cfg.IdleTTL = 20
+	l := newLimiter(t, cfg)
+	old := mustOpen(t, l, "hot", 4096, 0, 0)
+	staleSnapshot, err := l.Snapshot()
 	if err != nil {
-		t.Fatalf("Reconfigure: %v", err)
+		t.Fatalf("snapshot before eviction: %v", err)
 	}
-	if err := l.Refund(h, 1); !errors.Is(err, impl.ErrGenerationStale) {
-		t.Fatalf("stale refund: got %v", err)
+	if report := l.Compact(20); report.Evicted != 1 || report.Remaining != 0 {
+		t.Fatalf("full idle bucket not evicted: %+v", report)
 	}
-	if err := l.Refund(fresh, 1); err != nil {
-		t.Fatalf("fresh refund: %v", err)
+	if _, err := l.Take(old, 1, 20); !errors.Is(err, impl.ErrKeyUnknown) {
+		t.Fatalf("handle before reopen: got %v", err)
 	}
-	if err := l.Refund(fresh, 10); err != nil {
-		t.Fatalf("capped refund: %v", err)
+	cur := mustOpen(t, l, "hot", 4096, 0, 20)
+	if cur.Generation != 2 {
+		t.Fatalf("generation=%d after eviction, want 2", cur.Generation)
 	}
+	var allowed, throttled, staleRejected, restoreConflicts, compactEvicted, unexpected int64
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 40; j++ {
+				d, err := l.Take(cur, 1, 20)
+				switch {
+				case err != nil:
+					atomic.AddInt64(&unexpected, 1)
+				case d.Allowed:
+					atomic.AddInt64(&allowed, 1)
+				default:
+					atomic.AddInt64(&throttled, 1)
+				}
+			}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if err := l.Restore(staleSnapshot); errors.Is(err, impl.ErrGenerationStale) {
+					atomic.AddInt64(&restoreConflicts, 1)
+				} else {
+					atomic.AddInt64(&unexpected, 1)
+				}
+				atomic.AddInt64(&compactEvicted, int64(l.Compact(20).Evicted))
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 100; j++ {
+			if _, err := l.Take(old, 1, 20); errors.Is(err, impl.ErrGenerationStale) {
+				atomic.AddInt64(&staleRejected, 1)
+			} else {
+				atomic.AddInt64(&unexpected, 1)
+			}
+		}
+	}()
+	wg.Wait()
+	if unexpected != 0 {
+		t.Fatalf("unexpected outcomes=%d", unexpected)
+	}
+	if allowed != 64*40 || throttled != 0 {
+		t.Fatalf("allowed=%d throttled=%d, want 2560/0", allowed, throttled)
+	}
+	if restoreConflicts != 4*20 || staleRejected != 100 || compactEvicted != 0 {
+		t.Fatalf("restoreConflicts=%d staleRejected=%d compactEvicted=%d", restoreConflicts, staleRejected, compactEvicted)
+	}
+	wantTokens := int64(4096-64*40) * 1000
 	stats := l.Stats()
-	if stats.Refunded != 2 || stats.Rejected != 1 || stats.TokensMilli != 10000 {
-		t.Fatalf("stats=%+v", stats)
+	if stats.Allowed != 64*40 || stats.Throttled != 0 || stats.Rejected != 101 || stats.Restores != 0 {
+		t.Fatalf("stats after interleaving=%+v", stats)
+	}
+	if stats.TokensMilli != wantTokens || stats.Evicted != 1 {
+		t.Fatalf("token/eviction accounting=%+v, want tokens %d", stats, wantTokens)
+	}
+	if got := l.Epoch(); got != 1 {
+		t.Fatalf("failed restores advanced epoch to %d", got)
+	}
+	conflictBefore := l.Stats()
+	if err := l.Restore(staleSnapshot); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old-generation restore after interleaving: %v", err)
+	}
+	if l.Stats() != conflictBefore || l.Epoch() != 1 {
+		t.Fatal("failed restore after interleaving changed state")
+	}
+	live, err := l.Lookup("hot")
+	if err != nil || live.Generation != 2 {
+		t.Fatalf("live generation=%+v err=%v", live, err)
+	}
+	if d := mustTake(t, l, live, 1536, 20); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("remaining capacity wrong: %+v", d)
+	}
+	if d := mustTake(t, l, live, 1, 20); d.Allowed {
+		t.Fatalf("capacity doubled by rejected restores: %+v", d)
+	}
+	if err := l.Refund(live, 1000); err != nil {
+		t.Fatalf("refund for snapshot: %v", err)
+	}
+	own, err := l.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot after interleaving: %v", err)
+	}
+	if err := l.Restore(own); err != nil {
+		t.Fatalf("self restore: %v", err)
+	}
+	if got := l.Stats().TokensMilli; got != 1000*1000 {
+		t.Fatalf("self restore double-counted capacity: %d", got)
+	}
+	next, err := l.Lookup("hot")
+	if err != nil || next.Generation != 2 || next.Epoch != 2 {
+		t.Fatalf("self restore lost generation: %+v err=%v", next, err)
+	}
+	if _, err := l.Take(live, 1, 20); !errors.Is(err, impl.ErrEpochStale) {
+		t.Fatalf("pre-restore handle survived: %v", err)
+	}
+	if d := mustTake(t, l, next, 1000, 20); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("restored capacity wrong: %+v", d)
+	}
+	if d := mustTake(t, l, next, 1, 20); d.Allowed {
+		t.Fatalf("restored capacity leaked: %+v", d)
 	}
 }
 
@@ -440,6 +617,9 @@ func TestReconfigureBumpsGenerationAndClampsTokens(t *testing.T) {
 	}
 	if _, err := l.Take(h, 1, 0); !errors.Is(err, impl.ErrGenerationStale) {
 		t.Fatalf("old handle after reconfigure: %v", err)
+	}
+	if err := l.Refund(h, 1); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old handle refund after reconfigure: %v", err)
 	}
 	if d := mustTake(t, l, next, 3, 0); !d.Allowed || d.Remaining != 0 {
 		t.Fatalf("take after reconfigure: %+v", d)
@@ -750,8 +930,11 @@ func TestRestoreRejectsCorruptAndTruncatedAtomically(t *testing.T) {
 			t.Fatalf("case %d: epoch moved to %d", i, l.Epoch())
 		}
 	}
-	if d := mustTake(t, l, h, 1, 0); !d.Allowed {
-		t.Fatalf("limiter unusable after failed restores: %+v", d)
+	if d := mustTake(t, l, h, 8, 0); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("capacity leaked or lost after failed restores: %+v", d)
+	}
+	if d := mustTake(t, l, h, 1, 0); d.Allowed || d.RetryAfter != impl.RetryNever {
+		t.Fatalf("failed restores leaked capacity: %+v", d)
 	}
 }
 
@@ -781,6 +964,12 @@ func TestRestoreRejectsVersionAndAggregateMismatchAtomically(t *testing.T) {
 		if dst.Stats() != before || mustInfo(t, dst, keep) != beforeInfo || dst.Epoch() != 1 {
 			t.Fatalf("case %d: state changed after failure", i)
 		}
+	}
+	if d := mustTake(t, dst, keep, 8, 0); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("capacity leaked or lost after bad snapshots: %+v", d)
+	}
+	if d := mustTake(t, dst, keep, 1, 0); d.Allowed {
+		t.Fatalf("bad snapshots leaked capacity: %+v", d)
 	}
 	control := newLimiter(t, testConfig())
 	if err := control.Restore(good); err != nil {
@@ -839,6 +1028,12 @@ func TestRestoreRejectsInvalidBucketStateAtomically(t *testing.T) {
 			t.Fatalf("case %d: state changed after failure", i)
 		}
 	}
+	if d := mustTake(t, dst, keep, 8, 0); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("capacity leaked or lost after invalid bucket states: %+v", d)
+	}
+	if d := mustTake(t, dst, keep, 1, 0); d.Allowed {
+		t.Fatalf("invalid bucket states leaked capacity: %+v", d)
+	}
 }
 
 func TestRestoreRejectsGenerationReuseAtomically(t *testing.T) {
@@ -863,6 +1058,19 @@ func TestRestoreRejectsGenerationReuseAtomically(t *testing.T) {
 	if got, err := advanced.Lookup("a"); err != nil || got.Generation != 2 {
 		t.Fatalf("generation after failed restore: %+v err=%v", got, err)
 	}
+	if _, err := advanced.Take(h, 1, 0); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation handle after failed restore: %v", err)
+	}
+	ah, err := advanced.Lookup("a")
+	if err != nil {
+		t.Fatalf("lookup advanced a: %v", err)
+	}
+	if d := mustTake(t, advanced, ah, 5, 0); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("advanced capacity changed by failed restore: %+v", d)
+	}
+	if d := mustTake(t, advanced, ah, 1, 0); d.Allowed {
+		t.Fatalf("failed restore leaked advanced capacity: %+v", d)
+	}
 	extra := newLimiter(t, testConfig())
 	mustOpen(t, extra, "b", 5, 0, 0)
 	if err := extra.Restore(good); !errors.Is(err, impl.ErrGenerationStale) {
@@ -870,6 +1078,16 @@ func TestRestoreRejectsGenerationReuseAtomically(t *testing.T) {
 	}
 	if _, err := extra.Lookup("b"); err != nil {
 		t.Fatalf("extra key lost after failed restore: %v", err)
+	}
+	eb, err := extra.Lookup("b")
+	if err != nil {
+		t.Fatalf("lookup extra b: %v", err)
+	}
+	if d := mustTake(t, extra, eb, 5, 0); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("extra capacity changed by failed restore: %+v", d)
+	}
+	if d := mustTake(t, extra, eb, 1, 0); d.Allowed {
+		t.Fatalf("failed restore leaked extra capacity: %+v", d)
 	}
 	control := newLimiter(t, testConfig())
 	if err := control.Restore(good); err != nil {
@@ -911,35 +1129,114 @@ func TestConcurrentTake64ExactAdmission(t *testing.T) {
 	}
 }
 
-func TestConcurrentTake128ContentionExactBudget(t *testing.T) {
+func TestConcurrent128MixedTakeCompactRestoreExact(t *testing.T) {
 	l := newLimiter(t, testConfig())
-	h := mustOpen(t, l, "burst", 100, 0, 1)
-	var allowed, throttled, other int64
+	seed := mustOpen(t, l, "mix", 12000, 0, 0)
+	staleSnapshot, err := l.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot before reconfigure: %v", err)
+	}
+	cur, err := l.Reconfigure(seed, 12000, 0)
+	if err != nil {
+		t.Fatalf("reconfigure mix: %v", err)
+	}
+	if cur.Generation != 2 {
+		t.Fatalf("mix generation=%d, want 2", cur.Generation)
+	}
+	decoySeed := mustOpen(t, l, "decoy", 500, 0, 0)
+	decoy, err := l.Reconfigure(decoySeed, 500, 0)
+	if err != nil {
+		t.Fatalf("reconfigure decoy: %v", err)
+	}
+	if decoy.Generation != 2 {
+		t.Fatalf("decoy generation=%d, want 2", decoy.Generation)
+	}
+	const workers = 128
+	const takesPer = 100
+	var allowed, throttled, staleRejected, restoreConflicts, compactEvicted, unexpected int64
 	var wg sync.WaitGroup
-	for i := 0; i < 128; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d, err := l.Take(h, 1, 1)
-			switch {
-			case err != nil:
-				atomic.AddInt64(&other, 1)
-			case d.Allowed:
-				atomic.AddInt64(&allowed, 1)
-			case d.RetryAfter == impl.RetryNever:
-				atomic.AddInt64(&throttled, 1)
-			default:
-				atomic.AddInt64(&other, 1)
+			for j := 0; j < takesPer; j++ {
+				d, err := l.Take(cur, 1, 1)
+				switch {
+				case err != nil:
+					atomic.AddInt64(&unexpected, 1)
+				case d.Allowed:
+					atomic.AddInt64(&allowed, 1)
+				default:
+					atomic.AddInt64(&throttled, 1)
+				}
+			}
+			if _, err := l.Take(decoySeed, 1, 1); errors.Is(err, impl.ErrGenerationStale) {
+				atomic.AddInt64(&staleRejected, 1)
+			} else {
+				atomic.AddInt64(&unexpected, 1)
+			}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				if err := l.Restore(staleSnapshot); errors.Is(err, impl.ErrGenerationStale) {
+					atomic.AddInt64(&restoreConflicts, 1)
+				} else {
+					atomic.AddInt64(&unexpected, 1)
+				}
+				atomic.AddInt64(&compactEvicted, int64(l.Compact(1).Evicted))
 			}
 		}()
 	}
 	wg.Wait()
-	if allowed != 100 || throttled != 28 || other != 0 {
-		t.Fatalf("allowed=%d throttled=%d other=%d", allowed, throttled, other)
+	if unexpected != 0 {
+		t.Fatalf("unexpected outcomes=%d", unexpected)
+	}
+	if allowed != 12000 || throttled != 800 {
+		t.Fatalf("allowed=%d throttled=%d, want 12000/800", allowed, throttled)
+	}
+	if staleRejected != workers || restoreConflicts != 100 || compactEvicted != 0 {
+		t.Fatalf("staleRejected=%d restoreConflicts=%d compactEvicted=%d", staleRejected, restoreConflicts, compactEvicted)
 	}
 	stats := l.Stats()
-	if stats.Allowed != 100 || stats.Throttled != 28 || stats.TokensMilli != 0 {
-		t.Fatalf("stats=%+v", stats)
+	if stats.Allowed != 12000 || stats.Throttled != 800 || stats.Rejected != workers || stats.Restores != 0 {
+		t.Fatalf("stats after mixed workload=%+v", stats)
+	}
+	if stats.TokensMilli != 500*1000 || stats.Keys != 2 {
+		t.Fatalf("token/keys accounting=%+v", stats)
+	}
+	if got := l.Epoch(); got != 1 {
+		t.Fatalf("failed restores advanced epoch to %d", got)
+	}
+	live, err := l.Lookup("mix")
+	if err != nil || live.Generation != 2 || live.Epoch != 1 {
+		t.Fatalf("mix handle after workload: %+v err=%v", live, err)
+	}
+	if d := mustTake(t, l, live, 1, 1); d.Allowed {
+		t.Fatalf("mix capacity leaked: %+v", d)
+	}
+	conflictBefore := l.Stats()
+	if err := l.Restore(staleSnapshot); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("late stale restore: %v", err)
+	}
+	if l.Stats() != conflictBefore || l.Epoch() != 1 {
+		t.Fatal("late failed restore changed state")
+	}
+	decoyLive, err := l.Lookup("decoy")
+	if err != nil || decoyLive.Generation != 2 {
+		t.Fatalf("decoy handle after workload: %+v err=%v", decoyLive, err)
+	}
+	if d := mustTake(t, l, decoyLive, 500, 1); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("decoy capacity wrong: %+v", d)
+	}
+	if d := mustTake(t, l, decoyLive, 1, 1); d.Allowed {
+		t.Fatalf("decoy capacity leaked: %+v", d)
+	}
+	if stats := l.Stats(); stats.TokensMilli != 0 || stats.Allowed != 12001 || stats.Throttled != 802 {
+		t.Fatalf("final exact accounting=%+v", stats)
 	}
 }
 
@@ -1004,6 +1301,10 @@ func TestConcurrentSnapshotRestoreConsistency(t *testing.T) {
 func TestTradeoffTrapThroughputVersusGenerationValidation(t *testing.T) {
 	l := newLimiter(t, testConfig())
 	old := mustOpen(t, l, "zone", 4096, 0, 1)
+	conflict, err := l.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot before reconfigure: %v", err)
+	}
 	fresh, err := l.Reconfigure(old, 4096, 0)
 	if err != nil {
 		t.Fatalf("Reconfigure: %v", err)
@@ -1013,8 +1314,9 @@ func TestTradeoffTrapThroughputVersusGenerationValidation(t *testing.T) {
 	}
 	const workers = 128
 	const stalePer = 64
+	const restorePer = 16
 	const freshPer = 32
-	var staleRejected, freshAllowed, freshThrottled, unexpected int64
+	var staleRejected, restoreRejected, freshAllowed, freshThrottled, unexpected int64
 	start := time.Now()
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
@@ -1024,6 +1326,13 @@ func TestTradeoffTrapThroughputVersusGenerationValidation(t *testing.T) {
 			for j := 0; j < stalePer; j++ {
 				if _, err := l.Take(old, 1, 1); errors.Is(err, impl.ErrGenerationStale) {
 					atomic.AddInt64(&staleRejected, 1)
+				} else {
+					atomic.AddInt64(&unexpected, 1)
+				}
+			}
+			for j := 0; j < restorePer; j++ {
+				if err := l.Restore(conflict); errors.Is(err, impl.ErrGenerationStale) {
+					atomic.AddInt64(&restoreRejected, 1)
 				} else {
 					atomic.AddInt64(&unexpected, 1)
 				}
@@ -1049,6 +1358,9 @@ func TestTradeoffTrapThroughputVersusGenerationValidation(t *testing.T) {
 	if staleRejected != workers*stalePer {
 		t.Fatalf("stale rejections=%d, want %d", staleRejected, workers*stalePer)
 	}
+	if restoreRejected != workers*restorePer {
+		t.Fatalf("restore rejections=%d, want %d", restoreRejected, workers*restorePer)
+	}
 	if freshAllowed != 4096 || freshThrottled != 0 {
 		t.Fatalf("fresh allowed=%d throttled=%d, want 4096/0", freshAllowed, freshThrottled)
 	}
@@ -1056,11 +1368,20 @@ func TestTradeoffTrapThroughputVersusGenerationValidation(t *testing.T) {
 	if stats.Allowed != 4096 || stats.Throttled != 0 || stats.Rejected != workers*stalePer || stats.TokensMilli != 0 {
 		t.Fatalf("stats=%+v", stats)
 	}
+	if stats.Restores != 0 {
+		t.Fatalf("failed restores were counted as successful: %+v", stats)
+	}
+	if got := l.Epoch(); got != 1 {
+		t.Fatalf("failed restores advanced epoch to %d", got)
+	}
 	info := mustInfo(t, l, fresh)
 	if info.TokensMilli != 0 || info.Generation != 2 || info.Epoch != 1 {
 		t.Fatalf("final bucket=%+v", info)
 	}
-	ops := workers * (stalePer + freshPer)
+	if d := mustTake(t, l, fresh, 1, 1); d.Allowed {
+		t.Fatalf("failed restores leaked capacity: %+v", d)
+	}
+	ops := workers * (stalePer + restorePer + freshPer)
 	perSecond := float64(ops) / elapsed.Seconds()
 	if perSecond < 20000 {
 		t.Fatalf("throughput %.0f ops/s below 20000 ops/s floor (elapsed %v)", perSecond, elapsed)
