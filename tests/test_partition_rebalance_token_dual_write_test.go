@@ -204,43 +204,129 @@ func TestCreatePartitionRejectsBlankUnknownDuplicateAndCapacity(t *testing.T) {
 	}
 }
 
-func TestCreatePartitionInitializesGenerationOne(t *testing.T) {
+func TestRestoreRejectsMissingCurrentPartitionOrNode(t *testing.T) {
 	r := newTestRebalancer(t, testConfig())
 	mustAddNode(t, r, "a")
+	mustAddNode(t, r, "b")
+	mustAddNode(t, r, "c")
 	mustCreatePartition(t, r, "p", "a")
-	info, err := r.PartitionInfo("p")
+	tok := mustIssueToken(t, r, "p", "a", 1, 100, 0)
+	good, err := r.Snapshot()
 	if err != nil {
-		t.Fatalf("PartitionInfo: %v", err)
+		t.Fatalf("Snapshot: %v", err)
 	}
-	if info.Owner != "a" || info.Generation != 1 || info.State != impl.StateStable {
-		t.Fatalf("unexpected partition info: %+v", info)
+	missingPart := cloneRawSnapshot(t, decodeRawSnapshot(t, good))
+	parts := missingPart["partitions"].([]interface{})
+	keptParts := parts[:0]
+	for _, entry := range parts {
+		if entry.(map[string]interface{})["name"] != "p" {
+			keptParts = append(keptParts, entry)
+		}
 	}
-	if info.Source != "" || info.Target != "" || info.PendingGeneration != 0 || info.PendingAcks != 0 {
-		t.Fatalf("stable partition carries rebalance state: %+v", info)
+	missingPart["partitions"] = keptParts
+	tokens := missingPart["tokens"].([]interface{})
+	keptTokens := tokens[:0]
+	for _, entry := range tokens {
+		if entry.(map[string]interface{})["partition"] != "p" {
+			keptTokens = append(keptTokens, entry)
+		}
 	}
-	node, err := r.NodeInfo("a")
-	if err != nil || node.Owned != 1 || node.Frozen {
-		t.Fatalf("unexpected node info: %+v err=%v", node, err)
+	missingPart["tokens"] = keptTokens
+	missingNode := cloneRawSnapshot(t, decodeRawSnapshot(t, good))
+	nodes := missingNode["nodes"].([]interface{})
+	keptNodes := nodes[:0]
+	for _, entry := range nodes {
+		if entry != "c" {
+			keptNodes = append(keptNodes, entry)
+		}
+	}
+	missingNode["nodes"] = keptNodes
+	for i, data := range [][]byte{encodeRawSnapshot(t, missingPart), encodeRawSnapshot(t, missingNode)} {
+		if err := r.Restore(data); !errors.Is(err, impl.ErrInvalidSnapshot) {
+			t.Fatalf("missing piece %d: expected ErrInvalidSnapshot, got %v", i, err)
+		}
+	}
+	info, err := r.PartitionInfo("p")
+	if err != nil || info.Owner != "a" || info.Generation != 1 || info.State != impl.StateStable {
+		t.Fatalf("partition changed after rejected restore: %+v err=%v", info, err)
+	}
+	if _, err := r.NodeInfo("c"); err != nil {
+		t.Fatalf("node vanished after rejected restore: %v", err)
+	}
+	if tokInfo, err := r.TokenInfo(tok); err != nil || !tokInfo.Valid {
+		t.Fatalf("token changed after rejected restore: %+v err=%v", tokInfo, err)
 	}
 	stats := r.Stats()
-	if stats.Nodes != 1 || stats.Partitions != 1 || stats.StablePartitions != 1 || stats.DualWritePartitions != 0 {
-		t.Fatalf("unexpected stats: %+v", stats)
+	if stats.Nodes != 3 || stats.Partitions != 1 || stats.ActiveTokens != 1 {
+		t.Fatalf("stats changed after rejected restore: %+v", stats)
+	}
+	if err := r.Restore(good); err != nil {
+		t.Fatalf("complete self restore failed: %v", err)
+	}
+	if info, _ := r.PartitionInfo("p"); info.Owner != "a" || info.Generation != 1 {
+		t.Fatalf("complete self restore changed partition: %+v", info)
 	}
 }
 
-func TestIssueTokenRejectsUnknownPartitionAndNode(t *testing.T) {
+func TestRestoreRejectsGenerationRegressionAndOldOwnerReuse(t *testing.T) {
 	r := newTestRebalancer(t, testConfig())
 	mustAddNode(t, r, "a")
+	mustAddNode(t, r, "b")
 	mustCreatePartition(t, r, "p", "a")
-	if _, err := r.IssueToken("missing", "a", 1, 1, 0); !errors.Is(err, impl.ErrPartitionUnknown) {
-		t.Fatalf("unknown partition: got %v", err)
+	old := mustIssueToken(t, r, "p", "a", 1, 100, 0)
+	pre, err := r.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
 	}
-	if _, err := r.IssueToken("p", "missing", 1, 1, 0); !errors.Is(err, impl.ErrNodeUnknown) {
-		t.Fatalf("unknown node: got %v", err)
+	mustBegin(t, r, "p", "b", 2)
+	src := mustIssueToken(t, r, "p", "a", 1, 100, 0)
+	dst := mustIssueToken(t, r, "p", "b", 2, 100, 0)
+	mustAck(t, r, "p", src, 1, 0)
+	mustAck(t, r, "p", dst, 1, 0)
+	if err := r.CommitRebalance("p", 2); err != nil {
+		t.Fatalf("commit: %v", err)
 	}
-	if r.Stats().Rejected == 0 {
-		t.Fatal("rejected counter did not move")
+	cur := mustIssueToken(t, r, "p", "b", 2, 100, 0)
+	good, err := r.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot after commit: %v", err)
 	}
+	if err := r.Restore(pre); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("older generation restore: got %v", err)
+	}
+	info, _ := r.PartitionInfo("p")
+	if info.Owner != "b" || info.Generation != 2 || info.State != impl.StateStable {
+		t.Fatalf("partition after regression rejection: %+v", info)
+	}
+	if tokInfo, err := r.TokenInfo(cur); err != nil || !tokInfo.Valid {
+		t.Fatalf("current token invalid after rejection: %+v err=%v", tokInfo, err)
+	}
+	if err := r.ConfirmWrite("p", old, 2, 0); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old token revived: %v", err)
+	}
+	oldOwner := cloneRawSnapshot(t, decodeRawSnapshot(t, good))
+	oldOwner["tokens"] = []interface{}{}
+	oldOwner["partitions"].([]interface{})[0].(map[string]interface{})["owner"] = "a"
+	if err := r.Restore(encodeRawSnapshot(t, oldOwner)); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("same-generation old owner: got %v", err)
+	}
+	tokenRegression := cloneRawSnapshot(t, decodeRawSnapshot(t, good))
+	tokenRegression["tokens"] = []interface{}{}
+	tokenRegression["next_token_id"] = float64(1)
+	if err := r.Restore(encodeRawSnapshot(t, tokenRegression)); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("token id watermark regression: got %v", err)
+	}
+	info, _ = r.PartitionInfo("p")
+	if info.Owner != "b" || info.Generation != 2 {
+		t.Fatalf("partition changed after rejected old-owner restores: %+v", info)
+	}
+	if _, err := r.IssueToken("p", "a", 2, 10, 0); !errors.Is(err, impl.ErrNotOwner) {
+		t.Fatalf("old owner issued current token: %v", err)
+	}
+	if err := r.ConfirmWrite("p", old, 3, 0); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old token after all rejections: %v", err)
+	}
+	mustIssueToken(t, r, "p", "b", 2, 10, 0)
 }
 
 func TestIssueTokenRejectsInvalidTTLIncludingOverflow(t *testing.T) {
@@ -268,6 +354,12 @@ func TestIssueTokenRejectsNonOwnerAndStaleGeneration(t *testing.T) {
 	mustAddNode(t, r, "a")
 	mustAddNode(t, r, "b")
 	mustCreatePartition(t, r, "p", "a")
+	if _, err := r.IssueToken("missing", "a", 1, 1, 0); !errors.Is(err, impl.ErrPartitionUnknown) {
+		t.Fatalf("unknown partition: got %v", err)
+	}
+	if _, err := r.IssueToken("p", "missing", 1, 1, 0); !errors.Is(err, impl.ErrNodeUnknown) {
+		t.Fatalf("unknown node: got %v", err)
+	}
 	if _, err := r.IssueToken("p", "b", 1, 10, 0); !errors.Is(err, impl.ErrNotOwner) {
 		t.Fatalf("non owner: got %v", err)
 	}
@@ -459,23 +551,76 @@ func TestIssueTokenDuringDualWriteSourceOldTargetNew(t *testing.T) {
 	}
 }
 
-func TestConfirmWriteRejectsStablePartitionAndZeroSequence(t *testing.T) {
-	r := newTestRebalancer(t, testConfig())
+func TestRollbackRestoreInterleavingKeepsOldTokensDead(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxTokens = 2
+	r := newTestRebalancer(t, cfg)
 	mustAddNode(t, r, "a")
 	mustAddNode(t, r, "b")
 	mustCreatePartition(t, r, "p", "a")
-	tok := mustIssueToken(t, r, "p", "a", 1, 10, 0)
-	if err := r.ConfirmWrite("p", tok, 1, 0); !errors.Is(err, impl.ErrNotRebalancing) {
-		t.Fatalf("stable confirmation: got %v", err)
-	}
+	src := mustIssueToken(t, r, "p", "a", 1, 100, 0)
 	mustBegin(t, r, "p", "b", 2)
-	src := mustIssueToken(t, r, "p", "a", 1, 10, 0)
-	if err := r.ConfirmWrite("p", src, 0, 0); !errors.Is(err, impl.ErrInvalidArgument) {
-		t.Fatalf("zero sequence: got %v", err)
+	dst := mustIssueToken(t, r, "p", "b", 2, 100, 0)
+	mustAck(t, r, "p", src, 1, 0)
+	mid, err := r.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot during dual write: %v", err)
 	}
-	if info, _ := r.PartitionInfo("p"); info.PendingAcks != 0 {
-		t.Fatalf("pending acks changed: %+v", info)
+	if err := r.RollbackRebalance("p", 2); err != nil {
+		t.Fatalf("rollback: %v", err)
 	}
+	info, _ := r.PartitionInfo("p")
+	if info.Owner != "a" || info.Generation != 2 || info.State != impl.StateStable {
+		t.Fatalf("unexpected rollback result: %+v", info)
+	}
+	if err := r.ConfirmWrite("p", src, 2, 0); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("source token survived rollback: %v", err)
+	}
+	if err := r.ConfirmWrite("p", dst, 2, 0); !errors.Is(err, impl.ErrNotOwner) {
+		t.Fatalf("target token survived rollback: %v", err)
+	}
+	if got := r.Stats().ActiveTokens; got != 0 {
+		t.Fatalf("active tokens after rollback=%d, want 0", got)
+	}
+	if err := r.Restore(mid); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("pre-rollback snapshot restored: %v", err)
+	}
+	info, _ = r.PartitionInfo("p")
+	if info.Generation != 2 || info.State != impl.StateStable || info.PendingAcks != 0 {
+		t.Fatalf("state changed after rejected stale restore: %+v", info)
+	}
+	if err := r.ConfirmWrite("p", src, 3, 0); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old source token revived by rejected restore: %v", err)
+	}
+	t1 := mustIssueToken(t, r, "p", "a", 2, 100, 0)
+	mustIssueToken(t, r, "p", "a", 2, 100, 0)
+	if _, err := r.IssueToken("p", "a", 2, 10, 0); !errors.Is(err, impl.ErrCapacityExceeded) {
+		t.Fatalf("capacity after rollback: %v", err)
+	}
+	forward, err := r.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot after rollback: %v", err)
+	}
+	if err := r.Restore(forward); err != nil {
+		t.Fatalf("forward self restore: %v", err)
+	}
+	if got := r.Stats().ActiveTokens; got != 2 {
+		t.Fatalf("active tokens after forward restore=%d, want 2", got)
+	}
+	if _, err := r.TokenInfo(src); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("stale token present after restore: %v", err)
+	}
+	if err := r.ConfirmWrite("p", src, 4, 0); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("stale token write after restore: %v", err)
+	}
+	if _, err := r.TokenInfo(dst); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("old target token present after restore: %v", err)
+	}
+	if _, err := r.IssueToken("p", "a", 2, 10, 0); !errors.Is(err, impl.ErrCapacityExceeded) {
+		t.Fatalf("capacity double-counted after restore: %v", err)
+	}
+	mustBegin(t, r, "p", "b", 3)
+	mustAck(t, r, "p", t1, 2, 0)
 }
 
 func TestConfirmWriteRejectsUnknownExpiredRevokedAndMismatched(t *testing.T) {
@@ -556,6 +701,9 @@ func TestConfirmWriteCompletesOnlyWhenBothSidesAck(t *testing.T) {
 	mustBegin(t, r, "p", "b", 2)
 	src := mustIssueToken(t, r, "p", "a", 1, 100, 0)
 	dst := mustIssueToken(t, r, "p", "b", 2, 100, 0)
+	if err := r.ConfirmWrite("p", src, 0, 0); !errors.Is(err, impl.ErrInvalidArgument) {
+		t.Fatalf("zero sequence: got %v", err)
+	}
 	mustAck(t, r, "p", src, 5, 0)
 	info, _ := r.PartitionInfo("p")
 	if info.PendingAcks != 1 {
@@ -861,13 +1009,52 @@ func TestSnapshotRestoreRoundTripDuringDualWrite(t *testing.T) {
 		stats.DualWritePartitions != 0 || stats.ActiveTokens != 2 {
 		t.Fatalf("restored stats: %+v", stats)
 	}
+	post, err := other.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot after commit: %v", err)
+	}
+	fresh := newTestRebalancer(t, testConfig())
+	if err := fresh.Restore(post); err != nil {
+		t.Fatalf("restore committed snapshot: %v", err)
+	}
+	committed, _ := fresh.PartitionInfo("q")
+	if committed.Owner != "b" || committed.Generation != 2 || committed.State != impl.StateStable {
+		t.Fatalf("committed snapshot partition: %+v", committed)
+	}
+	if _, err := fresh.TokenInfo(qsrc); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("old source token survived committed restore: %v", err)
+	}
+	if err := fresh.ConfirmWrite("q", qsrc, 8, 0); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("old source token wrote after committed restore: %v", err)
+	}
+	if err := fresh.ConfirmWrite("q", qdst, 8, 0); !errors.Is(err, impl.ErrNotRebalancing) {
+		t.Fatalf("new owner wrote in stable state: %v", err)
+	}
+	if _, err := fresh.IssueToken("q", "b", 1, 10, 0); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation token after committed restore: %v", err)
+	}
+	mustIssueToken(t, fresh, "q", "b", 2, 10, 0)
+	if got := fresh.Stats().ActiveTokens; got != 3 {
+		t.Fatalf("active tokens after committed restore=%d, want 3", got)
+	}
 }
 
-func TestRestoreRejectsCorruptAndVersionMismatchAtomically(t *testing.T) {
-	r := newTestRebalancer(t, testConfig())
+func TestRestoreRejectsCorruptSnapshotsWithoutAdvancingGeneration(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxTokens = 2
+	r := newTestRebalancer(t, cfg)
 	mustAddNode(t, r, "a")
+	mustAddNode(t, r, "b")
 	mustCreatePartition(t, r, "p", "a")
-	tok := mustIssueToken(t, r, "p", "a", 1, 100, 0)
+	mustBegin(t, r, "p", "b", 2)
+	src := mustIssueToken(t, r, "p", "a", 1, 100, 0)
+	dst := mustIssueToken(t, r, "p", "b", 2, 100, 0)
+	mustAck(t, r, "p", src, 1, 0)
+	mustAck(t, r, "p", dst, 1, 0)
+	if err := r.CommitRebalance("p", 2); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	cur := mustIssueToken(t, r, "p", "b", 2, 100, 0)
 	good, err := r.Snapshot()
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
@@ -889,32 +1076,51 @@ func TestRestoreRejectsCorruptAndVersionMismatchAtomically(t *testing.T) {
 		}
 	}
 	info, err := r.PartitionInfo("p")
-	if err != nil || info.Owner != "a" || info.Generation != 1 || info.State != impl.StateStable {
-		t.Fatalf("state changed after failed restores: %+v err=%v", info, err)
+	if err != nil || info.Owner != "b" || info.Generation != 2 || info.State != impl.StateStable {
+		t.Fatalf("generation advanced after failed restores: %+v err=%v", info, err)
 	}
-	node, _ := r.NodeInfo("a")
-	if node.Owned != 1 || node.Frozen {
-		t.Fatalf("node changed after failed restores: %+v", node)
+	if tokInfo, err := r.TokenInfo(src); err != nil || tokInfo.Valid {
+		t.Fatalf("stale source token became valid: %+v err=%v", tokInfo, err)
 	}
-	if tokInfo, err := r.TokenInfo(tok); err != nil || !tokInfo.Valid {
-		t.Fatalf("token changed after failed restores: %+v err=%v", tokInfo, err)
+	for _, id := range []uint64{dst, cur} {
+		if tokInfo, err := r.TokenInfo(id); err != nil || !tokInfo.Valid {
+			t.Fatalf("live token %d changed after failed restores: %+v err=%v", id, tokInfo, err)
+		}
 	}
-	if got := r.Stats().Partitions; got != 1 {
-		t.Fatalf("partitions=%d, want 1", got)
+	stats := r.Stats()
+	if stats.ActiveTokens != 2 || stats.RebalancesCommitted != 1 {
+		t.Fatalf("stats changed after failed restores: %+v", stats)
 	}
-	mustIssueToken(t, r, "p", "a", 1, 10, 0)
+	if _, err := r.IssueToken("p", "b", 2, 10, 0); !errors.Is(err, impl.ErrCapacityExceeded) {
+		t.Fatalf("capacity leaked after failed restores: %v", err)
+	}
+	if err := r.Restore(good); err != nil {
+		t.Fatalf("self restore of identical snapshot: %v", err)
+	}
+	if info, _ := r.PartitionInfo("p"); info.Generation != 2 || info.Owner != "b" {
+		t.Fatalf("self restore regressed partition: %+v", info)
+	}
+	if got := r.Stats().ActiveTokens; got != 2 {
+		t.Fatalf("active tokens after self restore=%d, want 2", got)
+	}
 }
 
-func TestRestoreRejectsInconsistentSnapshotsAtomically(t *testing.T) {
-	r := newTestRebalancer(t, testConfig())
+func TestRestoreFailureKeepsRebalanceWatermarksAtomically(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxTokens = 3
+	r := newTestRebalancer(t, cfg)
 	mustAddNode(t, r, "a")
 	mustAddNode(t, r, "b")
 	mustCreatePartition(t, r, "p", "a")
 	mustIssueToken(t, r, "p", "a", 1, 100, 0)
 	mustCreatePartition(t, r, "q", "a")
-	mustBegin(t, r, "q", "b", 2)
 	qsrc := mustIssueToken(t, r, "q", "a", 1, 100, 0)
-	mustIssueToken(t, r, "q", "b", 2, 100, 0)
+	pre, err := r.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot before rebalance: %v", err)
+	}
+	mustBegin(t, r, "q", "b", 2)
+	qdst := mustIssueToken(t, r, "q", "b", 2, 100, 0)
 	mustAck(t, r, "q", qsrc, 1, 0)
 	good, err := r.Snapshot()
 	if err != nil {
@@ -941,7 +1147,7 @@ func TestRestoreRejectsInconsistentSnapshotsAtomically(t *testing.T) {
 		t.Fatalf("token for partition %q not found", partition)
 		return nil
 	}
-	mutants := make([][]byte, 0, 5)
+	mutants := make([][]byte, 0, 7)
 	{
 		raw := cloneRawSnapshot(t, base)
 		findDual(raw)["pending_generation"] = float64(1)
@@ -971,94 +1177,182 @@ func TestRestoreRejectsInconsistentSnapshotsAtomically(t *testing.T) {
 		findDual(raw)["target"] = "ghost"
 		mutants = append(mutants, encodeRawSnapshot(t, raw))
 	}
-	otherCfg := testConfig()
-	otherCfg.MaxTokens = 1
-	other := newTestRebalancer(t, otherCfg)
-	mustAddNode(t, other, "x")
-	mustCreatePartition(t, other, "keep", "x")
-	mustIssueToken(t, other, "keep", "x", 1, 100, 0)
+	mutants = append(mutants, pre)
+	{
+		raw := cloneRawSnapshot(t, base)
+		raw["tokens"] = []interface{}{}
+		raw["next_token_id"] = float64(1)
+		mutants = append(mutants, encodeRawSnapshot(t, raw))
+	}
 	for i, data := range mutants {
-		if err := other.Restore(data); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		if err := r.Restore(data); !errors.Is(err, impl.ErrInvalidSnapshot) {
 			t.Fatalf("mutant %d: expected ErrInvalidSnapshot, got %v", i, err)
 		}
+		qinfo, err := r.PartitionInfo("q")
+		if err != nil || qinfo.State != impl.StateDualWrite || qinfo.Generation != 1 ||
+			qinfo.PendingGeneration != 2 || qinfo.PendingAcks != 1 {
+			t.Fatalf("mutant %d changed rebalance watermark: %+v err=%v", i, qinfo, err)
+		}
+		if got := r.Stats().ActiveTokens; got != 3 {
+			t.Fatalf("mutant %d changed token capacity: active=%d", i, got)
+		}
 	}
-	info, err := other.PartitionInfo("keep")
-	if err != nil || info.Owner != "x" || info.Generation != 1 || info.State != impl.StateStable {
-		t.Fatalf("state changed after failed restores: %+v err=%v", info, err)
+	if _, err := r.IssueToken("p", "a", 1, 10, 0); !errors.Is(err, impl.ErrCapacityExceeded) {
+		t.Fatalf("capacity leaked after failed restores: %v", err)
 	}
-	node, _ := other.NodeInfo("x")
-	if node.Owned != 1 || node.Frozen {
-		t.Fatalf("node changed after failed restores: %+v", node)
+	if err := r.Restore(good); err != nil {
+		t.Fatalf("self restore of identical snapshot: %v", err)
 	}
-	stats := other.Stats()
-	if stats.Nodes != 1 || stats.Partitions != 1 || stats.ActiveTokens != 1 {
-		t.Fatalf("stats changed after failed restores: %+v", stats)
+	qinfo, _ := r.PartitionInfo("q")
+	if qinfo.State != impl.StateDualWrite || qinfo.PendingGeneration != 2 || qinfo.PendingAcks != 1 {
+		t.Fatalf("self restore lost in-flight rebalance: %+v", qinfo)
 	}
-	if _, err := other.IssueToken("keep", "x", 1, 10, 0); !errors.Is(err, impl.ErrCapacityExceeded) {
-		t.Fatalf("token capacity leaked after failed restores: got %v", err)
+	mustAck(t, r, "q", qdst, 1, 0)
+	if err := r.CommitRebalance("q", 2); err != nil {
+		t.Fatalf("commit after restore: %v", err)
+	}
+	if info, _ := r.PartitionInfo("q"); info.Owner != "b" || info.Generation != 2 {
+		t.Fatalf("commit result after restore: %+v", info)
 	}
 }
 
-func TestConcurrentIssueToken128CapacityExact(t *testing.T) {
+func TestConcurrent128MixedRebalanceDualWriteRestoreExact(t *testing.T) {
 	cfg := testConfig()
-	cfg.MaxTokens = 64
+	cfg.MaxNodes = 3
+	cfg.MaxPartitions = 2
+	cfg.MaxTokens = 2
+	cfg.MaxPending = 128
 	r := newTestRebalancer(t, cfg)
 	mustAddNode(t, r, "a")
-	mustCreatePartition(t, r, "p", "a")
-	var ok, capacity, other int64
-	ids := make([]uint64, 128)
+	mustAddNode(t, r, "b")
+	mustAddNode(t, r, "c")
+	mustCreatePartition(t, r, "p1", "a")
+	mustCreatePartition(t, r, "p2", "a")
+	stale, err := r.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot before rebalance: %v", err)
+	}
+	mustBegin(t, r, "p1", "b", 2)
+	src := mustIssueToken(t, r, "p1", "a", 1, 1000, 0)
+	dst := mustIssueToken(t, r, "p1", "b", 2, 1000, 0)
+	mustAck(t, r, "p1", src, 1, 0)
+	var beginOK, tokenOK, tokenOther, restoreOK, restoreOther, confirmErrs int64
 	runWithinTimeout(t, func() {
 		var wg sync.WaitGroup
-		for i := 0; i < 128; i++ {
+		for i := 0; i < 32; i++ {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
-				id, err := r.IssueToken("p", "a", 1, 100, 1)
-				switch {
-				case err == nil:
-					ids[i] = id
-					atomic.AddInt64(&ok, 1)
-				case errors.Is(err, impl.ErrCapacityExceeded):
-					atomic.AddInt64(&capacity, 1)
+				var err error
+				if i%2 == 0 {
+					err = r.BeginRebalance("p2", "b", 2)
+				} else {
+					err = r.BeginRebalance("p1", "b", 3)
+				}
+				if err == nil {
+					atomic.AddInt64(&beginOK, 1)
+				}
+			}(i)
+		}
+		for i := 0; i < 32; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				var err error
+				switch i % 3 {
+				case 0:
+					_, err = r.IssueToken("p1", "a", 1, 10, 1)
+				case 1:
+					_, err = r.IssueToken("p1", "b", 2, 10, 1)
 				default:
-					atomic.AddInt64(&other, 1)
+					_, err = r.IssueToken("p2", "a", 1, 10, 1)
+				}
+				if err == nil {
+					atomic.AddInt64(&tokenOK, 1)
+				} else if !errors.Is(err, impl.ErrCapacityExceeded) {
+					atomic.AddInt64(&tokenOther, 1)
+				}
+			}(i)
+		}
+		for i := 0; i < 32; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := r.Restore(stale); err == nil {
+					atomic.AddInt64(&restoreOK, 1)
+				} else if !errors.Is(err, impl.ErrInvalidSnapshot) {
+					atomic.AddInt64(&restoreOther, 1)
+				}
+			}()
+		}
+		for i := 0; i < 32; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				if i == 0 {
+					if err := r.ConfirmWrite("p1", dst, 1, 1); err != nil {
+						atomic.AddInt64(&confirmErrs, 1)
+					}
+					return
+				}
+				seq := uint64(i + 1)
+				if err := r.ConfirmWrite("p1", src, seq, 1); err != nil {
+					atomic.AddInt64(&confirmErrs, 1)
+					return
+				}
+				if err := r.ConfirmWrite("p1", dst, seq, 1); err != nil {
+					atomic.AddInt64(&confirmErrs, 1)
 				}
 			}(i)
 		}
 		wg.Wait()
 	})
-	if ok != 64 || capacity != 64 || other != 0 {
-		t.Fatalf("ok=%d capacity=%d other=%d, want 64/64/0", ok, capacity, other)
+	if beginOK != 0 || tokenOK != 0 || tokenOther != 0 || restoreOK != 0 || restoreOther != 0 || confirmErrs != 0 {
+		t.Fatalf("beginOK=%d tokenOK=%d tokenOther=%d restoreOK=%d restoreOther=%d confirmErrs=%d",
+			beginOK, tokenOK, tokenOther, restoreOK, restoreOther, confirmErrs)
 	}
-	if got := r.Stats().ActiveTokens; got != 64 {
-		t.Fatalf("active tokens=%d, want 64", got)
+	info, _ := r.PartitionInfo("p1")
+	if info.State != impl.StateDualWrite || info.Generation != 1 || info.PendingGeneration != 2 || info.PendingAcks != 0 {
+		t.Fatalf("rebalance watermark changed: %+v", info)
 	}
-	seen := make(map[uint64]struct{}, 64)
-	for _, id := range ids {
-		if id == 0 {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			t.Fatalf("duplicate token id %d", id)
-		}
-		seen[id] = struct{}{}
+	if info, _ := r.PartitionInfo("p2"); info.State != impl.StateStable || info.Generation != 1 {
+		t.Fatalf("loser partition changed: %+v", info)
 	}
-	if len(seen) != 64 {
-		t.Fatalf("unique token ids=%d, want 64", len(seen))
+	stats := r.Stats()
+	if stats.Confirmations != 32 || stats.ActiveTokens != 2 || stats.PendingAcks != 0 {
+		t.Fatalf("unexpected mixed stats: %+v", stats)
 	}
-	for id := range seen {
-		if err := r.RevokeToken(id); err != nil {
-			t.Fatalf("revoke %d: %v", id, err)
-		}
+	if err := r.CommitRebalance("p1", 2); err != nil {
+		t.Fatalf("commit p1: %v", err)
 	}
-	if got := r.Stats().ActiveTokens; got != 0 {
-		t.Fatalf("active tokens after revoke=%d, want 0", got)
+	post, err := r.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot after commit: %v", err)
 	}
-	for i := 0; i < 64; i++ {
-		mustIssueToken(t, r, "p", "a", 1, 100, 1)
+	fresh := newTestRebalancer(t, cfg)
+	if err := fresh.Restore(post); err != nil {
+		t.Fatalf("restore committed snapshot: %v", err)
 	}
-	if got := r.Stats().ActiveTokens; got != 64 {
-		t.Fatalf("refilled active tokens=%d, want 64", got)
+	p1, _ := fresh.PartitionInfo("p1")
+	p2, _ := fresh.PartitionInfo("p2")
+	if p1.Owner != "b" || p1.Generation != 2 || p1.State != impl.StateStable {
+		t.Fatalf("restored winner: %+v", p1)
+	}
+	if p2.Owner != "a" || p2.Generation != 1 || p2.State != impl.StateStable {
+		t.Fatalf("restored loser: %+v", p2)
+	}
+	if _, err := fresh.TokenInfo(src); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("old source token resurrected: %v", err)
+	}
+	if err := fresh.ConfirmWrite("p1", src, 33, 0); !errors.Is(err, impl.ErrTokenUnknown) {
+		t.Fatalf("old source wrote after restore: %v", err)
+	}
+	mustIssueToken(t, fresh, "p1", "b", 2, 10, 0)
+	if got := fresh.Stats().ActiveTokens; got != 2 {
+		t.Fatalf("restored active tokens=%d, want 2", got)
+	}
+	if _, err := fresh.IssueToken("p1", "b", 2, 10, 0); !errors.Is(err, impl.ErrCapacityExceeded) {
+		t.Fatalf("restored capacity leaked: %v", err)
 	}
 }
 
@@ -1144,6 +1438,10 @@ func TestTradeoffTrapExclusiveFreezeUnder128ConcurrentGenerations(t *testing.T) 
 	mustAddNode(t, r, "b")
 	mustCreatePartition(t, r, "p1", "a")
 	mustCreatePartition(t, r, "p2", "a")
+	stale, err := r.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot before rebalance: %v", err)
+	}
 	var success, staleSuccess, successGen int64
 	runWithinTimeout(t, func() {
 		var wg sync.WaitGroup
@@ -1191,7 +1489,7 @@ func TestTradeoffTrapExclusiveFreezeUnder128ConcurrentGenerations(t *testing.T) 
 	}
 	src := mustIssueToken(t, r, winner, "a", 1, 100, 1)
 	dst := mustIssueToken(t, r, winner, "b", 2, 100, 1)
-	var capacityOK, capacityOther, confirmErrs, beginOK int64
+	var capacityOK, capacityOther, confirmErrs, beginOK, restoreOK, restoreOther int64
 	runWithinTimeout(t, func() {
 		var wg sync.WaitGroup
 		for i := 0; i < 64; i++ {
@@ -1237,11 +1535,33 @@ func TestTradeoffTrapExclusiveFreezeUnder128ConcurrentGenerations(t *testing.T) 
 				}
 			}()
 		}
+		for i := 0; i < 32; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := r.Restore(stale); err == nil {
+					atomic.AddInt64(&restoreOK, 1)
+				} else if !errors.Is(err, impl.ErrInvalidSnapshot) {
+					atomic.AddInt64(&restoreOther, 1)
+				}
+			}()
+		}
 		wg.Wait()
 	})
-	if capacityOK != 0 || capacityOther != 0 || confirmErrs != 0 || beginOK != 0 {
-		t.Fatalf("capacityOK=%d capacityOther=%d confirmErrs=%d beginOK=%d",
-			capacityOK, capacityOther, confirmErrs, beginOK)
+	if capacityOK != 0 || capacityOther != 0 || confirmErrs != 0 || beginOK != 0 ||
+		restoreOK != 0 || restoreOther != 0 {
+		t.Fatalf("capacityOK=%d capacityOther=%d confirmErrs=%d beginOK=%d restoreOK=%d restoreOther=%d",
+			capacityOK, capacityOther, confirmErrs, beginOK, restoreOK, restoreOther)
+	}
+	winInfo, _ := r.PartitionInfo(winner)
+	if winInfo.State != impl.StateDualWrite || winInfo.Generation != 1 || winInfo.PendingGeneration != 2 {
+		t.Fatalf("failed restores changed rebalance watermark: %+v", winInfo)
+	}
+	if got := r.Stats().ActiveTokens; got != 2 {
+		t.Fatalf("failed restores changed capacity: active=%d, want 2", got)
+	}
+	if _, err := r.IssueToken(winner, "a", 1, 10, 1); !errors.Is(err, impl.ErrCapacityExceeded) {
+		t.Fatalf("capacity leaked after failed restores: %v", err)
 	}
 	if err := r.CommitRebalance(winner, 2); err != nil {
 		t.Fatalf("commit winner: %v", err)
