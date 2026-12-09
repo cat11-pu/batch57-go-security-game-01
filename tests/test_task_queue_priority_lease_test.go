@@ -569,26 +569,82 @@ func TestExpireLeasesOnlyDueAndIdempotent(t *testing.T) {
 	}
 }
 
-func TestExpireLeasesRequeuesForReclaim(t *testing.T) {
-	s := newTestScheduler(t, testConfig())
+func TestExpireRecycleRestoreInterleavingNoRevivalNoLeak(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxLeases = 4
+	s := newTestScheduler(t, cfg)
 	mustSubmit(t, s, "a", 5, 0)
-	first := mustClaim(t, s, "w", 0, 5)
+	mustSubmit(t, s, "b", 3, 0)
+	mustSubmit(t, s, "c", 1, 0)
+	recycled := mustClaim(t, s, "w", 0, 100)
+	active := mustClaim(t, s, "w", 0, 10)
+	expired := mustClaim(t, s, "w", 0, 5)
+	if recycled.TaskName != "a" || active.TaskName != "b" || expired.TaskName != "c" {
+		t.Fatalf("setup claims: %q %q %q", recycled.TaskName, active.TaskName, expired.TaskName)
+	}
 	if n := s.ExpireLeases(5); n != 1 {
 		t.Fatalf("expire=%d, want 1", n)
 	}
-	if err := s.Renew(first.ID, first.Generation, 5, 5); !errors.Is(err, impl.ErrLeaseExpired) {
-		t.Fatalf("renew expired lease: got %v", err)
+	if err := s.Recycle(recycled.ID, recycled.Generation, 6); err != nil {
+		t.Fatalf("Recycle failed: %v", err)
 	}
-	if err := s.Recycle(first.ID, first.Generation, 5); !errors.Is(err, impl.ErrLeaseExpired) {
-		t.Fatalf("recycle expired lease: got %v", err)
+	before := s.Stats()
+	data, err := s.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
 	}
-	second := mustClaim(t, s, "w", 5, 10)
-	if second.Incarnation != 1 || second.TaskName != "a" {
-		t.Fatalf("reclaim after expiry: %+v", second)
+	target := newTestScheduler(t, testConfig())
+	if err := target.Restore(data); err != nil {
+		t.Fatalf("Restore failed: %v", err)
 	}
-	st := s.Stats()
-	if st.Expired != 1 || st.Claimed != 2 || st.ActiveLeases != 1 || st.Pending != 0 {
-		t.Fatalf("stats: %+v", st)
+	if got := target.Stats(); got != before {
+		t.Fatalf("restored stats %+v, want %+v", got, before)
+	}
+	if err := target.Restore(data); err != nil {
+		t.Fatalf("repeated restore failed: %v", err)
+	}
+	if got := target.Stats(); got != before {
+		t.Fatalf("repeated restore leaked capacity: %+v want %+v", got, before)
+	}
+	if err := target.Renew(expired.ID, expired.Generation, 10, 7); !errors.Is(err, impl.ErrLeaseExpired) {
+		t.Fatalf("renew expired lease after restore: got %v", err)
+	}
+	if err := target.Recycle(expired.ID, expired.Generation, 7); !errors.Is(err, impl.ErrLeaseExpired) {
+		t.Fatalf("recycle expired lease after restore: got %v", err)
+	}
+	if err := target.Renew(recycled.ID, recycled.Generation, 10, 7); !errors.Is(err, impl.ErrStaleGeneration) {
+		t.Fatalf("renew recycled lease after restore: got %v", err)
+	}
+	if err := target.Renew(active.ID, active.Generation, 50, 7); err != nil {
+		t.Fatalf("renew live lease after restore: %v", err)
+	}
+	if got := target.ExpireLeases(100); got != 1 {
+		t.Fatalf("expire after restore=%d, want 1", got)
+	}
+	st := target.Stats()
+	if st.Tasks != 3 || st.Pending != 3 || st.ActiveLeases != 0 || st.Expired != 2 || st.Recycled != 1 {
+		t.Fatalf("stats after second expiry: %+v", st)
+	}
+	if err := target.Restore(data); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("restore after expiry must not lower watermarks: got %v", err)
+	}
+	st = target.Stats()
+	if st.Tasks != 3 || st.Pending != 3 || st.ActiveLeases != 0 || st.Expired != 2 {
+		t.Fatalf("failed restore leaked capacity: %+v", st)
+	}
+	view, err := target.Lease(expired.ID)
+	if err != nil || view.Active || !view.Expired {
+		t.Fatalf("expired lease revived: %+v err=%v", view, err)
+	}
+	if err := target.Renew(expired.ID, expired.Generation, 10, 101); !errors.Is(err, impl.ErrLeaseExpired) {
+		t.Fatalf("expired lease renewable after failed restore: %v", err)
+	}
+	if v := mustClaim(t, target, "w", 101, 10); v.TaskName != "a" {
+		t.Fatalf("expected a after drain, got %q", v.TaskName)
+	}
+	st = target.Stats()
+	if st.Tasks != 3 || st.Pending != 2 || st.ActiveLeases != 1 || st.Claimed != 4 {
+		t.Fatalf("final stats: %+v", st)
 	}
 }
 
@@ -701,102 +757,155 @@ func TestCompleteRemovesTaskAndClosesLease(t *testing.T) {
 	}
 }
 
-func TestSnapshotRestoreRoundTripPreservesQueueOrderAndLeases(t *testing.T) {
-	cfg := impl.Config{MaxTasks: 8, MaxLeases: 4, MaxPriority: 10, MaxTTL: 1000, AgingInterval: 1000, AgingStep: 2}
+func TestAgingRecycleRestoreInterleavingPreservesOrderAndCapacity(t *testing.T) {
+	cfg := impl.Config{MaxTasks: 8, MaxLeases: 4, MaxPriority: 10, MaxTTL: 1000, AgingInterval: 5, AgingStep: 2}
 	s := newTestScheduler(t, cfg)
-	mustSubmit(t, s, "a", 5, 0)
-	bID := mustSubmit(t, s, "b", 3, 1)
-	cID := mustSubmit(t, s, "c", 5, 2)
-	dID := mustSubmit(t, s, "d", 1, 3)
-	first := mustClaim(t, s, "w1", 10, 100)
-	second := mustClaim(t, s, "w2", 10, 100)
-	if first.TaskName != "a" || second.TaskName != "c" {
-		t.Fatalf("setup claims: %q %q", first.TaskName, second.TaskName)
+	oldID := mustSubmit(t, s, "old", 1, 0)
+	mustSubmit(t, s, "hot", 9, 20)
+	mustSubmit(t, s, "mid", 4, 25)
+	recycled := mustClaim(t, s, "w1", 20, 100)
+	hotLease := mustClaim(t, s, "w2", 21, 100)
+	midLease := mustClaim(t, s, "w3", 22, 100)
+	if recycled.TaskName != "old" || hotLease.TaskName != "hot" || midLease.TaskName != "mid" {
+		t.Fatalf("setup claims: %q %q %q", recycled.TaskName, hotLease.TaskName, midLease.TaskName)
 	}
-	if err := s.Recycle(second.ID, second.Generation, 20); err != nil {
+	if err := s.Recycle(recycled.ID, recycled.Generation, 30); err != nil {
 		t.Fatalf("Recycle failed: %v", err)
 	}
-	if err := s.Complete(first.ID, first.Generation); err != nil {
-		t.Fatalf("Complete failed: %v", err)
-	}
+	freshID := mustSubmit(t, s, "fresh", 4, 35)
 	before := s.Stats()
-	wantB, _ := s.Task(bID)
-	wantC, _ := s.Task(cID)
-	wantD, _ := s.Task(dID)
-	wantLease, _ := s.Lease(second.ID)
 	data, err := s.Snapshot()
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
-	targetCfg := impl.Config{MaxTasks: 1, MaxLeases: 1, MaxPriority: 1, MaxTTL: 1, AgingInterval: 1, AgingStep: 1}
-	target := newTestScheduler(t, targetCfg)
-	old := mustSubmit(t, target, "old", 1, 0)
+	target := newTestScheduler(t, testConfig())
 	if err := target.Restore(data); err != nil {
 		t.Fatalf("Restore failed: %v", err)
 	}
 	if got := target.Stats(); got != before {
 		t.Fatalf("restored stats %+v, want %+v", got, before)
 	}
-	if _, err := target.Task(old); !errors.Is(err, impl.ErrTaskUnknown) {
-		t.Fatalf("old task survived restore: %v", err)
+	if err := target.Restore(data); err != nil {
+		t.Fatalf("repeated restore failed: %v", err)
 	}
-	for id, want := range map[uint64]impl.TaskView{bID: wantB, cID: wantC, dID: wantD} {
-		got, err := target.Task(id)
-		if err != nil || got != want {
-			t.Fatalf("task %d restored %+v err=%v, want %+v", id, got, err, want)
-		}
+	if got := target.Stats(); got != before {
+		t.Fatalf("repeated restore double counted capacity: %+v want %+v", got, before)
 	}
-	gotLease, err := target.Lease(second.ID)
-	if err != nil || gotLease != wantLease {
-		t.Fatalf("lease restored %+v err=%v, want %+v", gotLease, err, wantLease)
+	view, err := target.Task(oldID)
+	if err != nil || !view.Pending || view.Incarnation != 1 || view.EnqueuedAt != 30 {
+		t.Fatalf("recycled task lost wait clock: %+v err=%v", view, err)
 	}
-	if _, err := target.Claim("w", 20, 2000); !errors.Is(err, impl.ErrInvalidPriority) {
-		t.Fatalf("restored MaxTTL not applied: %v", err)
+	effOld, _ := target.EffectivePriority(oldID, 40)
+	effFresh, _ := target.EffectivePriority(freshID, 40)
+	if effOld != 5 || effFresh != 6 {
+		t.Fatalf("effective priorities old=%d fresh=%d, want 5/6", effOld, effFresh)
 	}
-	if got, _ := target.EffectivePriority(cID, 20); got != 5 {
-		t.Fatalf("restored priority=%d, want 5", got)
+	if err := target.Renew(recycled.ID, recycled.Generation, 10, 40); !errors.Is(err, impl.ErrStaleGeneration) {
+		t.Fatalf("old lease revived after restore: %v", err)
 	}
-	fresh := mustClaim(t, target, "w", 20, 100)
-	if fresh.TaskName != "c" || fresh.Generation != 0 || fresh.Incarnation != 1 {
-		t.Fatalf("first claim after restore: %+v", fresh)
+	if err := target.Recycle(recycled.ID, recycled.Generation, 40); !errors.Is(err, impl.ErrStaleGeneration) {
+		t.Fatalf("old lease recycled after restore: %v", err)
 	}
-	if fresh.ID != 3 {
-		t.Fatalf("lease id=%d, want continued id 3", fresh.ID)
+	if err := target.Renew(hotLease.ID, hotLease.Generation, 50, 40); err != nil {
+		t.Fatalf("live lease broken by restore: %v", err)
 	}
-	if v := mustClaim(t, target, "w", 20, 100); v.TaskName != "b" {
-		t.Fatalf("second claim %q, want b", v.TaskName)
+	first := mustClaim(t, target, "w", 40, 100)
+	second := mustClaim(t, target, "w", 40, 100)
+	if first.TaskName != "fresh" || first.Incarnation != 0 {
+		t.Fatalf("aged order violated, first=%+v", first)
 	}
-	if v := mustClaim(t, target, "w", 20, 100); v.TaskName != "d" {
-		t.Fatalf("third claim %q, want d", v.TaskName)
+	if second.TaskName != "old" || second.Incarnation != 1 {
+		t.Fatalf("aged order violated, second=%+v", second)
+	}
+	if err := target.Restore(data); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("restore after new leases must not lower lease watermark: %v", err)
+	}
+	st := target.Stats()
+	if st.Tasks != 4 || st.Pending != 0 || st.ActiveLeases != 4 || st.Generation != 0 {
+		t.Fatalf("final stats: %+v", st)
+	}
+	if st.Claimed != 5 || st.Renewed != 1 || st.Recycled != 1 {
+		t.Fatalf("counter drift: %+v", st)
 	}
 }
 
-func TestRestoreRejectsCorruptJSONAtomically(t *testing.T) {
+func TestRestoreRejectsWatermarkRollbackAndOldLeaseRevival(t *testing.T) {
 	s := newTestScheduler(t, testConfig())
-	mustSubmit(t, s, "a", 5, 0)
-	lease := mustClaim(t, s, "w", 0, 10)
-	for i, data := range [][]byte{
-		[]byte("{"),
-		[]byte(""),
-		[]byte("null"),
-		[]byte("[]"),
-		[]byte(`{"version":1}`),
-	} {
-		if err := s.Restore(data); !errors.Is(err, impl.ErrInvalidSnapshot) {
-			t.Fatalf("case %d: expected ErrInvalidSnapshot, got %v", i, err)
+	aID := mustSubmit(t, s, "a", 5, 0)
+	bID := mustSubmit(t, s, "b", 3, 0)
+	mustSubmit(t, s, "c", 1, 0)
+	first := mustClaim(t, s, "w", 1, 100)
+	second := mustClaim(t, s, "w", 2, 100)
+	if first.TaskName != "a" || second.TaskName != "b" {
+		t.Fatalf("setup claims: %q %q", first.TaskName, second.TaskName)
+	}
+	staleSnap, err := s.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	if err := s.AdvanceGeneration(4, 10); err != nil {
+		t.Fatalf("AdvanceGeneration failed: %v", err)
+	}
+	if st := s.Stats(); st.Generation != 4 || st.ActiveLeases != 0 || st.Pending != 3 {
+		t.Fatalf("state after advance: %+v", st)
+	}
+	if err := s.Restore(staleSnap); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("pre-advance snapshot must be rejected: got %v", err)
+	}
+	if st := s.Stats(); st.Generation != 4 || st.ActiveLeases != 0 || st.Pending != 3 {
+		t.Fatalf("failed restore leaked generation or capacity: %+v", st)
+	}
+	for _, lease := range []impl.LeaseView{first, second} {
+		if err := s.Renew(lease.ID, lease.Generation, 10, 20); !errors.Is(err, impl.ErrStaleGeneration) {
+			t.Fatalf("old lease %d revived by restore: %v", lease.ID, err)
+		}
+		if err := s.Recycle(lease.ID, 4, 20); !errors.Is(err, impl.ErrStaleGeneration) {
+			t.Fatalf("old lease %d recycled after advance: %v", lease.ID, err)
 		}
 	}
-	task, err := s.Task(lease.TaskID)
-	if err != nil || task.Pending || task.LeaseID != lease.ID {
-		t.Fatalf("task changed: %+v err=%v", task, err)
+	emptySnap, err := newTestScheduler(t, testConfig()).Snapshot()
+	if err != nil {
+		t.Fatalf("empty snapshot failed: %v", err)
 	}
-	view, err := s.Lease(lease.ID)
-	if err != nil || !view.Active || view.Deadline != 10 {
-		t.Fatalf("lease changed: %+v err=%v", view, err)
+	if err := s.Restore(emptySnap); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("empty snapshot must not lower watermarks: got %v", err)
 	}
-	st := s.Stats()
-	if st.Submitted != 1 || st.Claimed != 1 || st.ActiveLeases != 1 || st.Pending != 0 {
-		t.Fatalf("stats: %+v", st)
+	curSnap, err := s.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	raw := decodeSnapshot(t, curSnap)
+	raw["tasks"] = raw["tasks"].([]interface{})[:2]
+	raw["next_task_id"] = float64(3)
+	badMissingTask := encodeSnapshot(t, raw)
+	if err := s.Restore(badMissingTask); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("snapshot missing a live task lowered task watermark: %v", err)
+	}
+	raw = decodeSnapshot(t, curSnap)
+	raw["leases"] = raw["leases"].([]interface{})[:1]
+	raw["next_lease_id"] = float64(2)
+	badMissingLease := encodeSnapshot(t, raw)
+	if err := s.Restore(badMissingLease); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("snapshot missing a lease lowered lease watermark: %v", err)
+	}
+	if st := s.Stats(); st.Generation != 4 || st.Pending != 3 || st.Tasks != 3 || st.ActiveLeases != 0 {
+		t.Fatalf("failed restores leaked state: %+v", st)
+	}
+	fresh := newTestScheduler(t, testConfig())
+	if err := fresh.Restore(curSnap); err != nil {
+		t.Fatalf("current snapshot rejected: %v", err)
+	}
+	if st := fresh.Stats(); st.Generation != 4 || st.Pending != 3 || st.Tasks != 3 {
+		t.Fatalf("fresh restored stats: %+v", st)
+	}
+	if _, err := fresh.Task(aID); err != nil {
+		t.Fatalf("task a lost in restore: %v", err)
+	}
+	if _, err := fresh.Task(bID); err != nil {
+		t.Fatalf("task b lost in restore: %v", err)
+	}
+	if err := fresh.Renew(first.ID, first.Generation, 10, 20); !errors.Is(err, impl.ErrStaleGeneration) {
+		t.Fatalf("old lease revived on fresh scheduler: %v", err)
 	}
 }
 
@@ -812,6 +921,20 @@ func TestRestoreRejectsInconsistentStateAtomically(t *testing.T) {
 	sanity := newTestScheduler(t, testConfig())
 	if err := sanity.Restore(base); err != nil {
 		t.Fatalf("valid snapshot rejected: %v", err)
+	}
+	for i, corrupt := range [][]byte{
+		[]byte("{"),
+		[]byte(""),
+		[]byte("null"),
+		[]byte("[]"),
+		[]byte(`{"version":1}`),
+	} {
+		if err := s.Restore(corrupt); !errors.Is(err, impl.ErrInvalidSnapshot) {
+			t.Fatalf("corrupt case %d: expected ErrInvalidSnapshot, got %v", i, err)
+		}
+	}
+	if st := s.Stats(); st.Submitted != 2 || st.Claimed != 1 || st.Pending != 1 || st.ActiveLeases != 1 {
+		t.Fatalf("corrupt restore changed state: %+v", st)
 	}
 	cases := []struct {
 		name   string
@@ -967,52 +1090,119 @@ func TestConcurrentClaim64AllUniqueTasks(t *testing.T) {
 	}
 }
 
-func TestConcurrentClaim128LimitedQueue(t *testing.T) {
+func TestConcurrent128MixedClaimRenewRecycle(t *testing.T) {
 	cfg := testConfig()
-	cfg.MaxTasks = 64
-	cfg.MaxLeases = 64
+	cfg.MaxTasks = 128
+	cfg.MaxLeases = 128
 	s := newTestScheduler(t, cfg)
-	for i := 0; i < 64; i++ {
-		mustSubmit(t, s, fmt.Sprintf("t%02d", i), i%10, 0)
+	for i := 0; i < 32; i++ {
+		mustSubmit(t, s, fmt.Sprintf("t%02d", i), 1, 0)
 	}
-	type result struct {
-		view impl.LeaseView
-		err  error
+	setup := make([]impl.LeaseView, 0, 32)
+	for i := 0; i < 32; i++ {
+		view := mustClaim(t, s, fmt.Sprintf("setup%d", i), 1, 100)
+		if view.TaskID != uint64(i+1) {
+			t.Fatalf("setup claim %d got task %d", i, view.TaskID)
+		}
+		setup = append(setup, view)
 	}
-	results := make(chan result, 128)
+	for i := 32; i < 128; i++ {
+		mustSubmit(t, s, fmt.Sprintf("t%02d", i), 5, 2)
+	}
+	claimResults := make(chan impl.LeaseView, 96)
+	var claimOK, claimOther int64
+	var renewOK, renewBad int64
+	var recycleOK, recycleBad int64
 	var wg sync.WaitGroup
-	for i := 0; i < 128; i++ {
+	for i := 0; i < 96; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			view, err := s.Claim(fmt.Sprintf("w%d", i), 1, 100)
-			results <- result{view: view, err: err}
+			view, err := s.Claim(fmt.Sprintf("cw%d", i), 2, 100)
+			if err != nil {
+				atomic.AddInt64(&claimOther, 1)
+				return
+			}
+			atomic.AddInt64(&claimOK, 1)
+			claimResults <- view
 		}(i)
 	}
+	for i := 0; i < 16; i++ {
+		view := setup[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Renew(view.ID, view.Generation, 50, 3); err != nil {
+				atomic.AddInt64(&renewBad, 1)
+				return
+			}
+			atomic.AddInt64(&renewOK, 1)
+		}()
+	}
+	for i := 16; i < 32; i++ {
+		view := setup[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Recycle(view.ID, view.Generation, 3); err != nil {
+				atomic.AddInt64(&recycleBad, 1)
+				return
+			}
+			atomic.AddInt64(&recycleOK, 1)
+		}()
+	}
 	wg.Wait()
-	close(results)
-	tasks := map[uint64]bool{}
-	var ok, noTask, other int
-	for r := range results {
-		switch {
-		case r.err == nil:
-			ok++
-			tasks[r.view.TaskID] = true
-		case errors.Is(r.err, impl.ErrNoTask):
-			noTask++
-		default:
-			other++
+	close(claimResults)
+	claimed := map[uint64]bool{}
+	leaseIDs := map[uint64]bool{}
+	for view := range claimResults {
+		if view.TaskID < 33 {
+			t.Fatalf("recycled low priority task %d jumped ahead of pending work", view.TaskID)
+		}
+		claimed[view.TaskID] = true
+		leaseIDs[view.ID] = true
+	}
+	if claimOK != 96 || claimOther != 0 {
+		t.Fatalf("claim ok=%d other=%d, want 96/0", claimOK, claimOther)
+	}
+	if len(claimed) != 96 || len(leaseIDs) != 96 {
+		t.Fatalf("unique tasks=%d leases=%d, want 96/96", len(claimed), len(leaseIDs))
+	}
+	for id := uint64(33); id <= 128; id++ {
+		if !claimed[id] {
+			t.Fatalf("high priority task %d was skipped", id)
 		}
 	}
-	if ok != 64 || noTask != 64 || other != 0 {
-		t.Fatalf("ok=%d noTask=%d other=%d, want 64/64/0", ok, noTask, other)
+	if renewOK != 16 || renewBad != 0 {
+		t.Fatalf("renew ok=%d bad=%d, want 16/0", renewOK, renewBad)
 	}
-	if len(tasks) != 64 {
-		t.Fatalf("unique tasks=%d, want 64", len(tasks))
+	if recycleOK != 16 || recycleBad != 0 {
+		t.Fatalf("recycle ok=%d bad=%d, want 16/0", recycleOK, recycleBad)
 	}
 	st := s.Stats()
-	if st.Pending != 0 || st.ActiveLeases != 64 || st.Claimed != 64 {
-		t.Fatalf("stats: %+v", st)
+	if st.Tasks != 128 || st.Pending != 16 || st.ActiveLeases != 112 {
+		t.Fatalf("stats after mixed phase: %+v", st)
+	}
+	if st.Claimed != 128 || st.Renewed != 16 || st.Recycled != 16 {
+		t.Fatalf("counters after mixed phase: %+v", st)
+	}
+	refilled := map[uint64]bool{}
+	for i := 0; i < 16; i++ {
+		view := mustClaim(t, s, "drain", 4, 100)
+		if view.TaskID < 17 || view.TaskID > 32 {
+			t.Fatalf("drain claimed task %d outside recycled set", view.TaskID)
+		}
+		refilled[view.TaskID] = true
+	}
+	if len(refilled) != 16 {
+		t.Fatalf("drain delivered %d unique tasks, want 16", len(refilled))
+	}
+	if _, err := s.Claim("late", 4, 100); !errors.Is(err, impl.ErrNoTask) {
+		t.Fatalf("claim after capacity fill: got %v", err)
+	}
+	st = s.Stats()
+	if st.Pending != 0 || st.ActiveLeases != 128 || st.Claimed != 144 || st.Tasks != 128 {
+		t.Fatalf("final stats: %+v", st)
 	}
 }
 
@@ -1031,6 +1221,10 @@ func TestTradeoffTrapGenerationValidationUnderLoad(t *testing.T) {
 		if err := s.Complete(old[i].ID, old[i].Generation); err != nil {
 			t.Fatalf("setup complete: %v", err)
 		}
+	}
+	staleSnap, err := s.Snapshot()
+	if err != nil {
+		t.Fatalf("setup snapshot: %v", err)
 	}
 	if err := s.AdvanceGeneration(1, 5); err != nil {
 		t.Fatalf("setup advance: %v", err)
@@ -1093,7 +1287,11 @@ func TestTradeoffTrapGenerationValidationUnderLoad(t *testing.T) {
 	close(claimed)
 	tasks := map[uint64]bool{}
 	leases := map[uint64]bool{}
+	var live impl.LeaseView
 	for view := range claimed {
+		if live.ID == 0 {
+			live = view
+		}
 		tasks[view.TaskID] = true
 		leases[view.ID] = true
 	}
@@ -1112,6 +1310,32 @@ func TestTradeoffTrapGenerationValidationUnderLoad(t *testing.T) {
 	st := s.Stats()
 	if st.Generation != 1 || st.ActiveLeases != 48 || st.Pending != 40 || st.Tasks != 88 {
 		t.Fatalf("stats: %+v", st)
+	}
+	beforeRestore := s.Stats()
+	if err := s.Restore(staleSnap); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("pre-advance snapshot must fail under load: %v", err)
+	}
+	cur, err := s.Snapshot()
+	if err != nil {
+		t.Fatalf("current snapshot: %v", err)
+	}
+	raw := decodeSnapshot(t, cur)
+	raw["generation"] = float64(0)
+	forged := encodeSnapshot(t, raw)
+	if err := s.Restore(forged); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("forged generation rollback must fail: %v", err)
+	}
+	if got := s.Stats(); got != beforeRestore {
+		t.Fatalf("failed restores leaked capacity or generation: %+v want %+v", got, beforeRestore)
+	}
+	if err := s.Renew(old[0].ID, old[0].Generation, 5, 8); !errors.Is(err, impl.ErrStaleGeneration) {
+		t.Fatalf("old lease revived after failed restore: %v", err)
+	}
+	if err := s.Renew(live.ID, live.Generation, 40, 8); err != nil {
+		t.Fatalf("live lease broken by failed restore: %v", err)
+	}
+	if _, err := s.Claim("late", 8, 100); !errors.Is(err, impl.ErrLeaseLimit) {
+		t.Fatalf("capacity leaked after failed restore: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed >= 5*time.Second {
 		t.Fatalf("workload took %v, want under 5s", elapsed)
