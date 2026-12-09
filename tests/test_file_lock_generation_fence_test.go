@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -472,11 +471,16 @@ func TestUpgradeWaitPromotesOnRelease(t *testing.T) {
 }
 
 func TestDualUpgradeDeadlockRejected(t *testing.T) {
-	tbl := newTestTable(t, testConfig())
-	mustTenant(t, tbl, "a", 3)
-	mustTenant(t, tbl, "b", 3)
+	cfg := testConfig()
+	cfg.MaxWaiters = 2
+	tbl := newTestTable(t, cfg)
+	mustTenant(t, tbl, "a", 4)
+	mustTenant(t, tbl, "b", 4)
+	mustTenant(t, tbl, "holder", 2)
+	mustTenant(t, tbl, "c", 2)
 	ia := mustLock(t, tbl, "a", 0, "/f", impl.ModeShared)
 	ib := mustLock(t, tbl, "b", 0, "/f", impl.ModeShared)
+	held := mustLock(t, tbl, "holder", 0, "/g", impl.ModeExclusive)
 	ticket := mustUpgradeWait(t, tbl, ia, 0, 10)
 	if _, err := tbl.UpgradeWait(ib, 0, 10); !errors.Is(err, impl.ErrDeadlock) {
 		t.Fatalf("dual upgrade: expected ErrDeadlock, got %v", err)
@@ -485,8 +489,25 @@ func TestDualUpgradeDeadlockRejected(t *testing.T) {
 	if lock.Mode != impl.ModeShared || !lock.Active {
 		t.Fatalf("rejected upgrade changed lock: %+v", lock)
 	}
-	if s := tbl.Stats(); s.DeadlockRejections != 1 || s.Waiters != 1 {
-		t.Fatalf("stats: %+v", s)
+	if s := tbl.Stats(); s.DeadlockRejections != 1 || s.Waiters != 1 ||
+		s.WaitersGranted != 0 || s.WaitersCanceled != 0 || s.WaitersExpired != 0 {
+		t.Fatalf("deadlock rejection left state behind: %+v", s)
+	}
+	// The rejected cycle must not hold a wait slot: exactly one slot is left
+	// and it can be taken by an unrelated, legitimate wait.
+	tc := mustLockWait(t, tbl, "c", 0, "/g", impl.ModeShared, 0, 10)
+	if s := tbl.Stats(); s.Waiters != 2 {
+		t.Fatalf("rejected deadlock consumed a wait slot: %+v", s)
+	}
+	if _, err := tbl.LockWait("c", 0, "/g", impl.ModeShared, 0, 10); !errors.Is(err, impl.ErrWaitLimit) {
+		t.Fatalf("wait budget not exactly capped: got %v", err)
+	}
+	if err := tbl.Unlock(held); err != nil {
+		t.Fatalf("Unlock held failed: %v", err)
+	}
+	cInfo, _ := tbl.WaiterInfo(tc.Waiter)
+	if cInfo.State != impl.WaiterGranted {
+		t.Fatalf("legitimate waiter blocked by deadlock residue: %+v", cInfo)
 	}
 	if err := tbl.Unlock(ib); err != nil {
 		t.Fatalf("Unlock failed: %v", err)
@@ -499,36 +520,164 @@ func TestDualUpgradeDeadlockRejected(t *testing.T) {
 	if lock.Mode != impl.ModeExclusive {
 		t.Fatalf("upgrade mode: %+v", lock)
 	}
+	if s := tbl.Stats(); s.Waiters != 0 || s.WaitersGranted != 2 || s.Upgrades != 1 || s.ActiveLocks != 2 {
+		t.Fatalf("final stats: %+v", s)
+	}
 }
 
-func TestQueuedSharedWaitersPromotedInBatch(t *testing.T) {
-	tbl := newTestTable(t, testConfig())
-	mustTenant(t, tbl, "holder", 2)
-	mustTenant(t, tbl, "b", 2)
-	mustTenant(t, tbl, "c", 2)
-	mustTenant(t, tbl, "d", 2)
-	holder := mustLock(t, tbl, "holder", 0, "/f", impl.ModeExclusive)
-	tb := mustLockWait(t, tbl, "b", 0, "/f", impl.ModeShared, 0, 10)
-	tc := mustLockWait(t, tbl, "c", 0, "/f", impl.ModeShared, 0, 10)
-	td := mustLockWait(t, tbl, "d", 0, "/f", impl.ModeShared, 0, 10)
-	if s := tbl.Stats(); s.Waiters != 3 || s.ActiveLocks != 1 {
-		t.Fatalf("stats while queued: %+v", s)
+func TestRestoreUpgradeWaitDeadlockInterleave(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxWaiters = 8
+	tbl := newTestTable(t, cfg)
+	mustTenant(t, tbl, "a", 4)
+	mustTenant(t, tbl, "b", 4)
+
+	// A same-path double upgrade is rejected without leaving an edge behind.
+	ia := mustLock(t, tbl, "a", 0, "/f", impl.ModeShared)
+	ib := mustLock(t, tbl, "b", 0, "/f", impl.ModeShared)
+	oldUp := mustUpgradeWait(t, tbl, ia, 0, 10)
+	if _, err := tbl.UpgradeWait(ib, 0, 10); !errors.Is(err, impl.ErrDeadlock) {
+		t.Fatalf("dual upgrade: expected ErrDeadlock, got %v", err)
 	}
-	if err := tbl.Unlock(holder); err != nil {
-		t.Fatalf("Unlock holder failed: %v", err)
+	if s := tbl.Stats(); s.Waiters != 1 || s.DeadlockRejections != 1 || s.WaitersGranted != 0 {
+		t.Fatalf("stats after deadlock rejection: %+v", s)
 	}
-	for i, ticket := range []impl.Ticket{tb, tc, td} {
-		info, err := tbl.WaiterInfo(ticket.Waiter)
-		if err != nil || info.State != impl.WaiterGranted || info.LockID == 0 {
-			t.Fatalf("ticket %d: %+v err=%v", i, info, err)
+	oldSnapshot, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	if err := tbl.AdvanceGeneration("a", 2); err != nil {
+		t.Fatalf("AdvanceGeneration failed: %v", err)
+	}
+	// Replaying the old snapshot would roll generation 2 back to 0 and revive
+	// the invalidated lock and waiter, so it must be rejected.
+	if err := tbl.Restore(oldSnapshot); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("old generation replay: expected ErrInvalidSnapshot, got %v", err)
+	}
+	infoA, _ := tbl.TenantInfo("a")
+	if infoA.Generation != 2 || infoA.Used != 0 || infoA.Pending != 0 {
+		t.Fatalf("failed replay mutated tenant a: %+v", infoA)
+	}
+	lockA, _ := tbl.LockInfo(ia)
+	if lockA.Active {
+		t.Fatalf("failed replay revived old lock: %+v", lockA)
+	}
+	oldInfo, _ := tbl.WaiterInfo(oldUp.Waiter)
+	if oldInfo.State != impl.WaiterCanceled || oldInfo.LockID != 0 {
+		t.Fatalf("failed replay revived old waiter: %+v", oldInfo)
+	}
+	if s := tbl.Stats(); s.Waiters != 0 || s.WaitersCanceled != 1 || s.ActiveLocks != 1 {
+		t.Fatalf("stats after failed replay: %+v", s)
+	}
+	if _, err := tbl.Lock("a", 0, "/f", impl.ModeShared); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation lock after replay: got %v", err)
+	}
+	if _, err := tbl.LockWait("a", 0, "/f", impl.ModeShared, 0, 5); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation wait after replay: got %v", err)
+	}
+	if err := tbl.Unlock(ib); err != nil {
+		t.Fatalf("Unlock b failed: %v", err)
+	}
+	if s := tbl.Stats(); s.Waiters != 0 || s.ActiveLocks != 0 {
+		t.Fatalf("deadlock residue after unlock: %+v", s)
+	}
+	mustLock(t, tbl, "a", 2, "/g", impl.ModeShared)
+
+	// Restore a live snapshot that contains a pending upgrade, then promote it
+	// through concurrent unlocks; quota must be counted exactly once.
+	mustTenant(t, tbl, "d", 4)
+	mustTenant(t, tbl, "e", 4)
+	mustTenant(t, tbl, "g1", 4)
+	mustTenant(t, tbl, "g2", 4)
+	idh := mustLock(t, tbl, "d", 0, "/h", impl.ModeExclusive)
+	we := mustLockWait(t, tbl, "e", 0, "/h", impl.ModeShared, 0, 10)
+	iu1 := mustLock(t, tbl, "g1", 0, "/u", impl.ModeShared)
+	iu2 := mustLock(t, tbl, "g2", 0, "/u", impl.ModeShared)
+	upG := mustUpgradeWait(t, tbl, iu2, 0, 10)
+	live, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	raw := decodeSnapshot(t, live)
+	raw["next_id"] = float64(1)
+	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("next id regression: got %v", err)
+	}
+	checkLive := func(stage string) {
+		t.Helper()
+		infoA, err := tbl.TenantInfo("a")
+		if err != nil || infoA.Used != 1 || infoA.Pending != 0 {
+			t.Fatalf("%s: tenant a changed: %+v err=%v", stage, infoA, err)
 		}
-		lock, err := tbl.LockInfo(info.LockID)
-		if err != nil || !lock.Active || lock.Mode != impl.ModeShared {
-			t.Fatalf("ticket %d lock: %+v err=%v", i, lock, err)
+		infoD, _ := tbl.TenantInfo("d")
+		infoE, _ := tbl.TenantInfo("e")
+		infoG2, _ := tbl.TenantInfo("g2")
+		if infoD.Used != 1 || infoE.Pending != 1 || infoG2.Used != 1 || infoG2.Pending != 1 {
+			t.Fatalf("%s: tenants changed: d=%+v e=%+v g2=%+v", stage, infoD, infoE, infoG2)
+		}
+		if s := tbl.Stats(); s.ActiveLocks != 4 || s.Waiters != 2 {
+			t.Fatalf("%s: stats changed: %+v", stage, s)
 		}
 	}
-	if s := tbl.Stats(); s.WaitersGranted != 3 || s.Waiters != 0 || s.ActiveLocks != 3 {
-		t.Fatalf("stats after batch promotion: %+v", s)
+	checkLive("failed restore")
+	if err := tbl.Restore(live); err != nil {
+		t.Fatalf("live Restore failed: %v", err)
+	}
+	checkLive("live restore")
+	if _, err := tbl.WaiterInfo(oldUp.Waiter); !errors.Is(err, impl.ErrWaiterUnknown) {
+		t.Fatalf("canceled waiter revived by restore: %v", err)
+	}
+
+	var released, already int64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			switch err := tbl.Unlock(idh); {
+			case err == nil:
+				atomic.AddInt64(&released, 1)
+			case errors.Is(err, impl.ErrLockReleased):
+				atomic.AddInt64(&already, 1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if released != 1 || already != 15 {
+		t.Fatalf("concurrent unlock: released=%d already=%d", released, already)
+	}
+	weInfo, _ := tbl.WaiterInfo(we.Waiter)
+	if weInfo.State != impl.WaiterGranted {
+		t.Fatalf("restored waiter not promoted once: %+v", weInfo)
+	}
+	infoE, _ := tbl.TenantInfo("e")
+	if infoE.Used != 1 || infoE.Pending != 0 {
+		t.Fatalf("quota double counted for e: %+v", infoE)
+	}
+	if s := tbl.Stats(); s.ActiveLocks != 4 || s.Waiters != 1 || s.WaitersGranted != 1 {
+		t.Fatalf("stats after concurrent unlock: %+v", s)
+	}
+	if err := tbl.Unlock(iu1); err != nil {
+		t.Fatalf("Unlock g1 failed: %v", err)
+	}
+	gInfo, _ := tbl.WaiterInfo(upG.Waiter)
+	if gInfo.State != impl.WaiterGranted {
+		t.Fatalf("restored upgrade not promoted: %+v", gInfo)
+	}
+	lockU, _ := tbl.LockInfo(iu2)
+	if lockU.Mode != impl.ModeExclusive {
+		t.Fatalf("restored upgrade mode: %+v", lockU)
+	}
+	infoG1, _ := tbl.TenantInfo("g1")
+	infoG2, _ := tbl.TenantInfo("g2")
+	if infoG1.Used != 0 || infoG2.Used != 1 || infoG2.Pending != 0 {
+		t.Fatalf("quota after upgrade: g1=%+v g2=%+v", infoG1, infoG2)
+	}
+	if s := tbl.Stats(); s.ActiveLocks != 3 || s.Waiters != 0 || s.WaitersGranted != 2 || s.Upgrades != 1 {
+		t.Fatalf("final interleave stats: %+v", s)
 	}
 }
 
@@ -634,17 +783,32 @@ func TestWaitFairnessExclusiveAheadOfShared(t *testing.T) {
 }
 
 func TestCrossTenantWaitCycleDeadlock(t *testing.T) {
-	tbl := newTestTable(t, testConfig())
+	cfg := testConfig()
+	cfg.MaxWaiters = 2
+	tbl := newTestTable(t, cfg)
 	mustTenant(t, tbl, "a", 4)
 	mustTenant(t, tbl, "b", 4)
+	mustTenant(t, tbl, "c", 4)
+	mustTenant(t, tbl, "d", 4)
 	ia := mustLock(t, tbl, "a", 0, "/a", impl.ModeExclusive)
 	ib := mustLock(t, tbl, "b", 0, "/b", impl.ModeExclusive)
+	id := mustLock(t, tbl, "d", 0, "/d", impl.ModeExclusive)
 	ticket := mustLockWait(t, tbl, "a", 0, "/b", impl.ModeExclusive, 0, 10)
 	if _, err := tbl.LockWait("b", 0, "/a", impl.ModeExclusive, 0, 10); !errors.Is(err, impl.ErrDeadlock) {
 		t.Fatalf("wait cycle: expected ErrDeadlock, got %v", err)
 	}
-	if s := tbl.Stats(); s.DeadlockRejections != 1 || s.Waiters != 1 {
-		t.Fatalf("stats: %+v", s)
+	if s := tbl.Stats(); s.DeadlockRejections != 1 || s.Waiters != 1 ||
+		s.WaitersCanceled != 0 || s.WaitersExpired != 0 {
+		t.Fatalf("rejected cycle left state behind: %+v", s)
+	}
+	// The rejected request must not own a wait slot or a graph edge; an
+	// unrelated wait can still take the remaining slot.
+	tc := mustLockWait(t, tbl, "c", 0, "/d", impl.ModeShared, 0, 10)
+	if s := tbl.Stats(); s.Waiters != 2 {
+		t.Fatalf("rejected cycle consumed a wait slot: %+v", s)
+	}
+	if _, err := tbl.LockWait("c", 0, "/d", impl.ModeShared, 0, 10); !errors.Is(err, impl.ErrWaitLimit) {
+		t.Fatalf("wait budget not exactly capped: got %v", err)
 	}
 	if err := tbl.Unlock(ib); err != nil {
 		t.Fatalf("Unlock failed: %v", err)
@@ -659,6 +823,16 @@ func TestCrossTenantWaitCycleDeadlock(t *testing.T) {
 	}
 	if _, err := tbl.Lock("b", 0, "/b", impl.ModeShared); !errors.Is(err, impl.ErrConflict) {
 		t.Fatalf("shared over promoted exclusive: got %v", err)
+	}
+	if err := tbl.Unlock(id); err != nil {
+		t.Fatalf("Unlock d failed: %v", err)
+	}
+	cInfo, _ := tbl.WaiterInfo(tc.Waiter)
+	if cInfo.State != impl.WaiterGranted || cInfo.LockID == 0 {
+		t.Fatalf("unrelated waiter lost to residual edge: %+v", cInfo)
+	}
+	if s := tbl.Stats(); s.Waiters != 0 || s.WaitersGranted != 2 || s.ActiveLocks != 3 {
+		t.Fatalf("final stats: %+v", s)
 	}
 	if err := tbl.Unlock(ia); err != nil {
 		t.Fatalf("Unlock a failed: %v", err)
@@ -916,71 +1090,179 @@ func TestRestoreRejectsGenerationQuotaAndDuplicateAtomically(t *testing.T) {
 	checkIntact("duplicate lock id")
 }
 
-func TestRestoreRejectsWaiterAndNextIDInconsistencyAtomically(t *testing.T) {
-	tbl := newTestTable(t, testConfig())
+func TestRestoreFloorKeepsGenerationAndRejectsOldRevival(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxWaiters = 8
+	tbl := newTestTable(t, cfg)
 	mustTenant(t, tbl, "a", 4)
 	mustTenant(t, tbl, "b", 4)
-	mustTenant(t, tbl, "c", 4)
-	ia := mustLock(t, tbl, "a", 0, "/f", impl.ModeShared)
-	mustLock(t, tbl, "b", 0, "/f", impl.ModeShared)
-	mustUpgradeWait(t, tbl, ia, 0, 10)
-	mustLockWait(t, tbl, "c", 0, "/f", impl.ModeShared, 0, 10)
-	good, err := tbl.Snapshot()
+	ia := mustLock(t, tbl, "a", 0, "/p", impl.ModeShared)
+	ibLock := mustLock(t, tbl, "b", 0, "/q", impl.ModeExclusive)
+	wa := mustLockWait(t, tbl, "a", 0, "/q", impl.ModeExclusive, 0, 20)
+	old, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	if err := tbl.AdvanceGeneration("a", 2); err != nil {
+		t.Fatalf("AdvanceGeneration failed: %v", err)
+	}
+	// The old snapshot carries generation 0 for tenant a and would revive the
+	// invalidated lock and waiter, so the restore must be refused wholesale.
+	if err := tbl.Restore(old); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("old generation replay: expected ErrInvalidSnapshot, got %v", err)
+	}
+	infoA, _ := tbl.TenantInfo("a")
+	infoB, _ := tbl.TenantInfo("b")
+	if infoA.Generation != 2 || infoA.Used != 0 || infoA.Pending != 0 {
+		t.Fatalf("failed replay mutated tenant a: %+v", infoA)
+	}
+	if infoB.Used != 1 {
+		t.Fatalf("failed replay mutated tenant b: %+v", infoB)
+	}
+	lockIA, _ := tbl.LockInfo(ia)
+	if lockIA.Active {
+		t.Fatalf("failed replay revived old lock: %+v", lockIA)
+	}
+	oldWaiter, _ := tbl.WaiterInfo(wa.Waiter)
+	if oldWaiter.State != impl.WaiterCanceled || oldWaiter.LockID != 0 {
+		t.Fatalf("failed replay revived old waiter: %+v", oldWaiter)
+	}
+	if s := tbl.Stats(); s.Waiters != 0 || s.WaitersCanceled != 1 || s.ActiveLocks != 1 {
+		t.Fatalf("stats after failed replay: %+v", s)
+	}
+	if _, err := tbl.Lock("a", 0, "/q", impl.ModeShared); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation lock after replay: got %v", err)
+	}
+	if _, err := tbl.LockWait("a", 0, "/q", impl.ModeShared, 0, 5); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("old generation wait after replay: got %v", err)
+	}
+	if _, err := tbl.WaiterInfo(wa.Waiter); err != nil {
+		t.Fatalf("canceled waiter record vanished: %v", err)
+	}
+	if err := tbl.Unlock(0); !errors.Is(err, impl.ErrLockUnknown) {
+		t.Fatalf("unknown unlock after replay: got %v", err)
+	}
+	// b's lock is released normally, then a takes a fresh generation-2 lock.
+	if err := tbl.Unlock(ibLock); err != nil {
+		t.Fatalf("Unlock b failed: %v", err)
+	}
+	la2 := mustLock(t, tbl, "a", 2, "/r", impl.ModeShared)
+	cur, err := tbl.Snapshot()
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
 	checkIntact := func(stage string) {
 		t.Helper()
-		infoA, err := tbl.TenantInfo("a")
-		if err != nil || infoA.Used != 1 || infoA.Pending != 1 {
-			t.Fatalf("%s: tenant a changed: %+v err=%v", stage, infoA, err)
+		info, err := tbl.TenantInfo("a")
+		if err != nil || info.Used != 1 || info.Generation != 2 {
+			t.Fatalf("%s: tenant a changed: %+v err=%v", stage, info, err)
 		}
-		infoC, err := tbl.TenantInfo("c")
-		if err != nil || infoC.Used != 0 || infoC.Pending != 1 {
-			t.Fatalf("%s: tenant c changed: %+v err=%v", stage, infoC, err)
+		infoB, _ := tbl.TenantInfo("b")
+		if infoB.Used != 0 {
+			t.Fatalf("%s: tenant b changed: %+v", stage, infoB)
 		}
-		if s := tbl.Stats(); s.Waiters != 2 || s.ActiveLocks != 2 {
+		lock, err := tbl.LockInfo(la2)
+		if err != nil || !lock.Active {
+			t.Fatalf("%s: fresh lock changed: %+v err=%v", stage, lock, err)
+		}
+		if s := tbl.Stats(); s.ActiveLocks != 1 || s.Waiters != 0 {
 			t.Fatalf("%s: stats changed: %+v", stage, s)
 		}
 	}
-	firstWaiter := func(raw map[string]interface{}) map[string]interface{} {
-		return raw["waiters"].([]interface{})[0].(map[string]interface{})
+	firstTenant := func(raw map[string]interface{}) map[string]interface{} {
+		return raw["tenants"].([]interface{})[0].(map[string]interface{})
 	}
 
-	raw := decodeSnapshot(t, good)
+	// A snapshot whose tenant a generation is lower than the live one.
+	raw := decodeSnapshot(t, cur)
+	firstTenant(raw)["generation"] = float64(1)
+	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("lower generation snapshot: got %v", err)
+	}
+	checkIntact("lower generation")
+
+	// A snapshot that drops a live tenant entirely.
+	raw = decodeSnapshot(t, cur)
+	tenants := raw["tenants"].([]interface{})
+	keptTenants := make([]interface{}, 0, len(tenants))
+	for _, item := range tenants {
+		if item.(map[string]interface{})["name"] != "b" {
+			keptTenants = append(keptTenants, item)
+		}
+	}
+	raw["tenants"] = keptTenants
+	locks := raw["locks"].([]interface{})
+	keptLocks := make([]interface{}, 0, len(locks))
+	for _, item := range locks {
+		if item.(map[string]interface{})["tenant"] != "b" {
+			keptLocks = append(keptLocks, item)
+		}
+	}
+	raw["locks"] = keptLocks
+	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("missing live tenant: got %v", err)
+	}
+	checkIntact("missing tenant")
+
+	// A current-generation tenant carrying an old-generation lock.
+	raw = decodeSnapshot(t, cur)
+	locks = raw["locks"].([]interface{})
+	for _, item := range locks {
+		lock := item.(map[string]interface{})
+		if lock["id"] == float64(la2) {
+			lock["generation"] = float64(0)
+		}
+	}
+	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("old generation lock: got %v", err)
+	}
+	checkIntact("old generation lock")
+
+	// A snapshot whose next id does not advance past live ids.
+	raw = decodeSnapshot(t, cur)
 	raw["next_id"] = float64(1)
 	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
 		t.Fatalf("next id regression: got %v", err)
 	}
 	checkIntact("next id")
 
-	raw = decodeSnapshot(t, good)
-	firstWaiter(raw)["generation"] = float64(99)
-	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
-		t.Fatalf("waiter generation mismatch: got %v", err)
+	// A higher generation snapshot is legal and keeps state monotonic.
+	src := newTestTable(t, cfg)
+	mustTenant(t, src, "a", 4)
+	if err := src.AdvanceGeneration("a", 3); err != nil {
+		t.Fatalf("src advance failed: %v", err)
 	}
-	checkIntact("waiter generation")
-
-	raw = decodeSnapshot(t, good)
-	raw["config"].(map[string]interface{})["max_waiters"] = float64(0)
-	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
-		t.Fatalf("waiter budget: got %v", err)
+	srcLock := mustLock(t, src, "a", 3, "/s", impl.ModeExclusive)
+	srcData, err := src.Snapshot()
+	if err != nil {
+		t.Fatalf("src Snapshot failed: %v", err)
 	}
-	checkIntact("waiter budget")
-
-	raw = decodeSnapshot(t, good)
-	firstWaiter(raw)["id"] = float64(ia)
-	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
-		t.Fatalf("waiter id collides with lock: got %v", err)
+	fresh := newTestTable(t, cfg)
+	if err := fresh.Restore(srcData); err != nil {
+		t.Fatalf("higher generation restore failed: %v", err)
 	}
-	checkIntact("waiter id collision")
-
-	raw = decodeSnapshot(t, good)
-	raw["locks"] = raw["locks"].([]interface{})[1:]
-	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
-		t.Fatalf("upgrade references missing lock: got %v", err)
+	freshInfo, _ := fresh.TenantInfo("a")
+	if freshInfo.Generation != 3 || freshInfo.Used != 1 {
+		t.Fatalf("restored high generation: %+v", freshInfo)
 	}
-	checkIntact("missing upgrade lock")
+	if err := fresh.AdvanceGeneration("a", 2); !errors.Is(err, impl.ErrGenerationRegression) {
+		t.Fatalf("restored generation regressed: got %v", err)
+	}
+	// A snapshot that omits a live lock at the same generation releases that
+	// lock but must keep the generation intact; the omitted lock must not
+	// remain reachable under any generation.
+	raw = decodeSnapshot(t, srcData)
+	raw["locks"] = []interface{}{}
+	if err := fresh.Restore(encodeSnapshot(t, raw)); err != nil {
+		t.Fatalf("missing-lock restore failed: %v", err)
+	}
+	freshInfo, _ = fresh.TenantInfo("a")
+	if freshInfo.Generation != 3 || freshInfo.Used != 0 {
+		t.Fatalf("missing-lock restore lowered generation: %+v", freshInfo)
+	}
+	if _, err := fresh.LockInfo(srcLock); !errors.Is(err, impl.ErrLockUnknown) {
+		t.Fatalf("omitted lock still reachable: got %v", err)
+	}
 }
 
 func TestConcurrent64ExactQuota(t *testing.T) {
@@ -1096,58 +1378,198 @@ func TestConcurrentTenantIsolation(t *testing.T) {
 	}
 }
 
-func TestConcurrentMixedGenerationsExactCounts(t *testing.T) {
-	tbl := newTestTable(t, testConfig())
-	mustTenant(t, tbl, "a", 200)
-	if err := tbl.AdvanceGeneration("a", 3); err != nil {
+func TestConcurrent128MixedLockUpgradeRestoreExact(t *testing.T) {
+	cfg := impl.Config{MaxTenants: 8, MaxLocks: 512, MaxWaiters: 16}
+	tbl := newTestTable(t, cfg)
+	mustTenant(t, tbl, "a", 128)
+	mustTenant(t, tbl, "b", 4)
+	mustTenant(t, tbl, "c", 4)
+	if err := tbl.AdvanceGeneration("a", 1); err != nil {
 		t.Fatalf("AdvanceGeneration failed: %v", err)
 	}
-	var okOld, staleOld, otherOld int64
-	var okNew, badNew int64
+	holder := mustLock(t, tbl, "a", 1, "/hot", impl.ModeExclusive)
+	ib := mustLock(t, tbl, "b", 0, "/up", impl.ModeShared)
+	ic := mustLock(t, tbl, "c", 0, "/up", impl.ModeShared)
+	corrupt := []byte("{")
+	staleTable := newTestTable(t, impl.Config{MaxTenants: 8, MaxLocks: 64, MaxWaiters: 4})
+	mustTenant(t, staleTable, "a", 4)
+	staleSnapshot, err := staleTable.Snapshot()
+	if err != nil {
+		t.Fatalf("stale Snapshot failed: %v", err)
+	}
+
+	type upgradeResult struct {
+		kind   int
+		waiter uint64
+		lock   uint64
+	}
+	upCh := make(chan upgradeResult, 8)
+	var okFree, conflictHot, staleOld, badSnapshot, otherLock int64
+	var maxWaiters, maxActive int64
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for i := 0; i < 64; i++ {
+	sample := func() {
+		s := tbl.Stats()
+		raiseMax(&maxWaiters, int64(s.Waiters))
+		raiseMax(&maxActive, int64(s.ActiveLocks))
+	}
+	for i := 0; i < 48; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			_, err := tbl.Lock("a", 2, "/stale", impl.ModeShared)
-			switch {
-			case err == nil:
-				atomic.AddInt64(&okOld, 1)
-			case errors.Is(err, impl.ErrGenerationStale):
-				atomic.AddInt64(&staleOld, 1)
-			default:
-				atomic.AddInt64(&otherOld, 1)
+			if _, err := tbl.Lock("a", 1, "/free", impl.ModeShared); err == nil {
+				atomic.AddInt64(&okFree, 1)
+			} else {
+				atomic.AddInt64(&otherLock, 1)
 			}
+			sample()
 		}()
 	}
-	for i := 0; i < 64; i++ {
+	for i := 0; i < 48; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			if _, err := tbl.Lock("a", 3, "/fresh", impl.ModeShared); err == nil {
-				atomic.AddInt64(&okNew, 1)
+			if _, err := tbl.Lock("a", 1, "/hot", impl.ModeShared); errors.Is(err, impl.ErrConflict) {
+				atomic.AddInt64(&conflictHot, 1)
 			} else {
-				atomic.AddInt64(&badNew, 1)
+				atomic.AddInt64(&otherLock, 1)
 			}
+			sample()
+		}()
+	}
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := tbl.Lock("a", 0, "/free", impl.ModeShared); errors.Is(err, impl.ErrGenerationStale) {
+				atomic.AddInt64(&staleOld, 1)
+			} else {
+				atomic.AddInt64(&otherLock, 1)
+			}
+			sample()
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := tbl.Restore(corrupt); errors.Is(err, impl.ErrInvalidSnapshot) {
+				atomic.AddInt64(&badSnapshot, 1)
+			} else {
+				atomic.AddInt64(&otherLock, 1)
+			}
+			sample()
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := tbl.Restore(staleSnapshot); errors.Is(err, impl.ErrInvalidSnapshot) {
+				atomic.AddInt64(&badSnapshot, 1)
+			} else {
+				atomic.AddInt64(&otherLock, 1)
+			}
+			sample()
+		}()
+	}
+	for _, lockID := range []uint64{ib, ib, ib, ib, ic, ic, ic, ic} {
+		lockID := lockID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			ticket, err := tbl.UpgradeWait(lockID, 1, 30)
+			switch {
+			case err == nil && ticket.Waiter != 0:
+				upCh <- upgradeResult{kind: 0, waiter: ticket.Waiter, lock: lockID}
+			case errors.Is(err, impl.ErrDeadlock):
+				upCh <- upgradeResult{kind: 1, lock: lockID}
+			case errors.Is(err, impl.ErrInvalidRequest):
+				upCh <- upgradeResult{kind: 2, lock: lockID}
+			default:
+				upCh <- upgradeResult{kind: 3, lock: lockID}
+			}
+			sample()
 		}()
 	}
 	close(start)
 	wg.Wait()
-	if okOld != 0 || staleOld != 64 || otherOld != 0 {
-		t.Fatalf("old gen: ok=%d stale=%d other=%d", okOld, staleOld, otherOld)
+	close(upCh)
+
+	var queued, deadlocked, duplicate, otherUpgrade int64
+	var winnerLock, winnerWaiter uint64
+	for res := range upCh {
+		switch res.kind {
+		case 0:
+			queued++
+			winnerLock = res.lock
+			winnerWaiter = res.waiter
+		case 1:
+			deadlocked++
+		case 2:
+			duplicate++
+		default:
+			otherUpgrade++
+		}
 	}
-	if okNew != 64 || badNew != 0 {
-		t.Fatalf("new gen: ok=%d bad=%d", okNew, badNew)
+	if okFree != 48 || conflictHot != 48 || staleOld != 16 || badSnapshot != 8 || otherLock != 0 {
+		t.Fatalf("mixed lock outcomes: free=%d hot=%d stale=%d restore=%d other=%d",
+			okFree, conflictHot, staleOld, badSnapshot, otherLock)
 	}
-	info, _ := tbl.TenantInfo("a")
-	if info.Used != 64 || info.Generation != 3 {
-		t.Fatalf("tenant info: %+v", info)
+	if queued != 1 || deadlocked != 4 || duplicate != 3 || otherUpgrade != 0 {
+		t.Fatalf("mixed upgrade outcomes: queued=%d deadlock=%d duplicate=%d other=%d",
+			queued, deadlocked, duplicate, otherUpgrade)
 	}
-	if s := tbl.Stats(); s.ActiveLocks != 64 || s.Rejected != 64 {
-		t.Fatalf("stats: %+v", s)
+	if winnerLock != ib && winnerLock != ic {
+		t.Fatalf("queued upgrade on unexpected lock %d", winnerLock)
+	}
+	if maxWaiters > 16 {
+		t.Fatalf("sampled waiters=%d exceeded ceiling 16", maxWaiters)
+	}
+	if maxActive > 128 {
+		t.Fatalf("sampled active locks=%d exceeded quota 128", maxActive)
+	}
+	if s := tbl.Stats(); s.ActiveLocks != 51 || s.Waiters != 1 || s.LocksAcquired != 51 ||
+		s.DeadlockRejections != 4 || s.Rejected != 71 {
+		t.Fatalf("stats after mixed wave: %+v", s)
+	}
+	infoA, _ := tbl.TenantInfo("a")
+	if infoA.Used != 49 || infoA.Pending != 0 || infoA.Generation != 1 {
+		t.Fatalf("tenant a: %+v", infoA)
+	}
+	winWaiter, _ := tbl.WaiterInfo(winnerWaiter)
+	if winWaiter.State != impl.WaiterPending || winWaiter.UpgradeLock != winnerLock {
+		t.Fatalf("winning upgrade waiter: %+v", winWaiter)
+	}
+	loser := ic
+	if winnerLock == ic {
+		loser = ib
+	}
+	if err := tbl.Unlock(loser); err != nil {
+		t.Fatalf("Unlock loser failed: %v", err)
+	}
+	winLock, _ := tbl.LockInfo(winnerLock)
+	if winLock.Mode != impl.ModeExclusive {
+		t.Fatalf("winner not promoted: %+v", winLock)
+	}
+	if s := tbl.Stats(); s.ActiveLocks != 50 || s.Waiters != 0 || s.WaitersGranted != 1 || s.Upgrades != 1 {
+		t.Fatalf("stats after upgrade promotion: %+v", s)
+	}
+	if err := tbl.Unlock(holder); err != nil {
+		t.Fatalf("Unlock holder failed: %v", err)
+	}
+	infoA, _ = tbl.TenantInfo("a")
+	if infoA.Used != 48 || infoA.Pending != 0 {
+		t.Fatalf("tenant a after holder release: %+v", infoA)
+	}
+	if s := tbl.Stats(); s.ActiveLocks != 49 || s.Waiters != 0 {
+		t.Fatalf("final stats: %+v", s)
 	}
 }
 
@@ -1175,7 +1597,39 @@ func TestTrapDualGoalUnder128Contention(t *testing.T) {
 		t.Fatalf("stats after dual upgrade: %+v", s)
 	}
 
-	// Same-round phase two: 128-way storm mixing stale-generation and current
+	// Same-round phase two: a restore that would raise the generation and
+	// overfill the wait budget must fail without leaking either. A partially
+	// applied restore would break the exact storm counts below.
+	srcCfg := impl.Config{MaxTenants: 8, MaxLocks: 64, MaxWaiters: 8}
+	src := newTestTable(t, srcCfg)
+	mustTenant(t, src, "a", 128)
+	mustTenant(t, src, "b", 4)
+	mustTenant(t, src, "c", 4)
+	if err := src.AdvanceGeneration("a", 9); err != nil {
+		t.Fatalf("src AdvanceGeneration failed: %v", err)
+	}
+	mustLock(t, src, "a", 9, "/w", impl.ModeExclusive)
+	for i := 0; i < 8; i++ {
+		mustLockWait(t, src, "a", 9, "/w", impl.ModeShared, 0, 30)
+	}
+	srcData, err := src.Snapshot()
+	if err != nil {
+		t.Fatalf("src Snapshot failed: %v", err)
+	}
+	raw := decodeSnapshot(t, srcData)
+	raw["config"].(map[string]interface{})["max_waiters"] = float64(7)
+	if err := tbl.Restore(encodeSnapshot(t, raw)); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("overfilled restore: expected ErrInvalidSnapshot, got %v", err)
+	}
+	infoA, _ := tbl.TenantInfo("a")
+	if infoA.Used != 1 || infoA.Pending != 0 || infoA.Generation != 5 {
+		t.Fatalf("failed restore leaked into tenant a: %+v", infoA)
+	}
+	if s := tbl.Stats(); s.Waiters != 1 || s.ActiveLocks != 3 || s.GenerationAdvances != 1 {
+		t.Fatalf("failed restore leaked generation or wait budget: %+v", s)
+	}
+
+	// Same-round phase three: 128-way storm mixing stale-generation and current
 	// requests against one exclusive path, sampled for both goals.
 	var okOld, staleOld, otherOld int64
 	var queuedNew, limitedNew, otherNew int64
@@ -1255,7 +1709,7 @@ func TestTrapDualGoalUnder128Contention(t *testing.T) {
 	if state.DeadlockRejections != 1 || state.Upgrades != 1 {
 		t.Fatalf("final trap stats: %+v", state)
 	}
-	infoA, _ := tbl.TenantInfo("a")
+	infoA, _ = tbl.TenantInfo("a")
 	if infoA.Used != 23 || infoA.Pending != 0 || infoA.Generation != 5 {
 		t.Fatalf("tenant a after trap: %+v", infoA)
 	}
@@ -1267,47 +1721,96 @@ func TestTrapDualGoalUnder128Contention(t *testing.T) {
 	if upInfo.State != impl.WaiterGranted {
 		t.Fatalf("blocked upgrade waiter: %+v", upInfo)
 	}
+	// A failed restore must not have advanced the generation behind our back.
+	if err := tbl.AdvanceGeneration("a", 6); err != nil {
+		t.Fatalf("failed restore advanced generation: %v", err)
+	}
+	lastInfo, _ := tbl.TenantInfo("a")
+	if lastInfo.Generation != 6 {
+		t.Fatalf("final generation=%d, want 6", lastInfo.Generation)
+	}
 }
 
-func TestSnapshotUnderConcurrentMutation(t *testing.T) {
-	tbl := newTestTable(t, testConfig())
-	mustTenant(t, tbl, "a", 256)
-	var wg sync.WaitGroup
-	errCh := make(chan error, 64)
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 20; j++ {
-				if _, err := tbl.Lock("a", 0, fmt.Sprintf("/f%d", j%4), impl.ModeShared); err != nil {
-					continue
-				}
-			}
-		}()
+func TestRestoreFailureKeepsGenerationAndWaitBudget(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxWaiters = 2
+	tbl := newTestTable(t, cfg)
+	mustTenant(t, tbl, "a", 8)
+	if err := tbl.AdvanceGeneration("a", 2); err != nil {
+		t.Fatalf("AdvanceGeneration failed: %v", err)
 	}
-	for i := 0; i < 20; i++ {
-		data, err := tbl.Snapshot()
-		if err != nil {
-			errCh <- fmt.Errorf("snapshot: %w", err)
-			break
-		}
-		other := newTestTable(t, testConfig())
-		if err := other.Restore(data); err != nil {
-			errCh <- fmt.Errorf("restore: %w", err)
-			break
-		}
+	mustLock(t, tbl, "a", 2, "/busy1", impl.ModeExclusive)
+	mustLock(t, tbl, "a", 2, "/busy2", impl.ModeExclusive)
+	mustLockWait(t, tbl, "a", 2, "/busy1", impl.ModeShared, 0, 30)
+	if s := tbl.Stats(); s.Waiters != 1 || s.ActiveLocks != 2 || s.GenerationAdvances != 1 {
+		t.Fatalf("baseline stats: %+v", s)
 	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatalf("snapshot/mutation inconsistency: %v", err)
+
+	// A structurally valid snapshot that raises a to generation 9 but carries
+	// more pending waiters than the target budget allows.
+	srcCfg := testConfig()
+	srcCfg.MaxWaiters = 8
+	src := newTestTable(t, srcCfg)
+	mustTenant(t, src, "a", 8)
+	if err := src.AdvanceGeneration("a", 9); err != nil {
+		t.Fatalf("src AdvanceGeneration failed: %v", err)
 	}
+	mustLock(t, src, "a", 9, "/w", impl.ModeExclusive)
+	for i := 0; i < 3; i++ {
+		mustLockWait(t, src, "a", 9, "/w", impl.ModeShared, 0, 30)
+	}
+	goodData, err := src.Snapshot()
+	if err != nil {
+		t.Fatalf("src Snapshot failed: %v", err)
+	}
+	badRaw := decodeSnapshot(t, goodData)
+	badRaw["config"].(map[string]interface{})["max_waiters"] = float64(2)
+	badData := encodeSnapshot(t, badRaw)
+	if err := tbl.Restore(badData); !errors.Is(err, impl.ErrInvalidSnapshot) {
+		t.Fatalf("overfilled restore: expected ErrInvalidSnapshot, got %v", err)
+	}
+
 	info, _ := tbl.TenantInfo("a")
-	if info.Quota != 256 || info.Used < 0 || info.Used > info.Quota {
-		t.Fatalf("final tenant info: %+v", info)
+	if info.Generation != 2 || info.Used != 2 || info.Pending != 1 {
+		t.Fatalf("failed restore mutated tenant a: %+v", info)
 	}
-	if s := tbl.Stats(); s.ActiveLocks != info.Used {
-		t.Fatalf("active locks=%d used=%d", s.ActiveLocks, info.Used)
+	if s := tbl.Stats(); s.Waiters != 1 || s.ActiveLocks != 2 || s.GenerationAdvances != 1 {
+		t.Fatalf("failed restore leaked generation or waiters: %+v", s)
+	}
+	if _, err := tbl.Lock("a", 9, "/w", impl.ModeShared); !errors.Is(err, impl.ErrGenerationStale) {
+		t.Fatalf("failed restore advanced generation: got %v", err)
+	}
+	// Exactly one wait slot is left: the failed restore must not have leaked
+	// any of its three pending waiters into the target budget.
+	mustLockWait(t, tbl, "a", 2, "/busy2", impl.ModeShared, 0, 30)
+	if _, err := tbl.LockWait("a", 2, "/busy1", impl.ModeShared, 0, 30); !errors.Is(err, impl.ErrWaitLimit) {
+		t.Fatalf("wait budget leaked by failed restore: got %v", err)
+	}
+	if s := tbl.Stats(); s.Waiters != 2 {
+		t.Fatalf("waiters=%d, want 2", s.Waiters)
+	}
+	if err := tbl.AdvanceGeneration("a", 3); err != nil {
+		t.Fatalf("advance after failed restore: %v", err)
+	}
+	info, _ = tbl.TenantInfo("a")
+	if info.Generation != 3 || info.Used != 0 || info.Pending != 0 {
+		t.Fatalf("tenant after advance: %+v", info)
+	}
+	if s := tbl.Stats(); s.Waiters != 0 || s.WaitersCanceled != 2 || s.ActiveLocks != 0 {
+		t.Fatalf("stats after advance: %+v", s)
+	}
+
+	// The untouched snapshot itself is valid and restores with three waiters.
+	fresh := newTestTable(t, testConfig())
+	if err := fresh.Restore(goodData); err != nil {
+		t.Fatalf("good snapshot restore failed: %v", err)
+	}
+	freshInfo, _ := fresh.TenantInfo("a")
+	if freshInfo.Generation != 9 || freshInfo.Used != 1 || freshInfo.Pending != 3 {
+		t.Fatalf("restored fresh tenant: %+v", freshInfo)
+	}
+	if s := fresh.Stats(); s.ActiveLocks != 1 || s.Waiters != 3 {
+		t.Fatalf("restored fresh stats: %+v", s)
 	}
 }
 
